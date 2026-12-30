@@ -1,7 +1,6 @@
 # Environment dan rahasia
 .env
 .env.*
-!.env.example
 
 # Build dan artefak Go
 /backend/bin/
