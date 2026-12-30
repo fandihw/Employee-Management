@@ -1,0 +1,245 @@
+package team
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+
+	"employee-management/backend/internal/auth"
+	"employee-management/backend/internal/request"
+	"employee-management/backend/internal/response"
+)
+
+// UseCase adalah kontrak service tim yang dibutuhkan Handler.
+type UseCase interface {
+	Create(ctx context.Context, actor auth.Principal, input Input) (TeamView, error)
+	List(ctx context.Context, actor auth.Principal, filter ListFilter) (ListView, error)
+	ListMembers(ctx context.Context, actor auth.Principal, filter ListFilter) (MemberListView, error)
+	Get(ctx context.Context, actor auth.Principal, id string) (TeamView, error)
+	Update(ctx context.Context, actor auth.Principal, id string, input Input) (TeamView, error)
+	Delete(ctx context.Context, actor auth.Principal, id string) (DeleteView, error)
+}
+
+// Handler melayani endpoint CRUD tim (khusus Admin/HR).
+type Handler struct {
+	service UseCase
+	logger  *slog.Logger
+}
+
+// NewHandler membuat handler tim.
+func NewHandler(service UseCase, logger *slog.Logger) *Handler {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Handler{service: service, logger: logger}
+}
+
+// RegisterRoutes mendaftarkan route tim di bawah group API. Seluruh route
+// hanya dapat diakses Admin/HR dengan sesi valid dan kata sandi yang sudah
+// diganti.
+func (h *Handler) RegisterRoutes(api *gin.RouterGroup, authHandler *auth.Handler) {
+	group := api.Group("/teams")
+	group.Use(
+		authHandler.RequireAuth(),
+		authHandler.RequirePasswordChanged(),
+		authHandler.RequireRole(auth.RoleAdminHR),
+	)
+
+	group.POST("", h.Create)
+	group.GET("", h.List)
+	group.GET("/:id", h.Get)
+	group.PUT("/:id", h.Update)
+	group.DELETE("/:id", h.Delete)
+
+	members := api.Group("/team-members")
+	members.Use(
+		authHandler.RequireAuth(),
+		authHandler.RequirePasswordChanged(),
+		authHandler.RequireRole(auth.RoleManajer),
+	)
+	members.GET("", h.ListMembers)
+}
+
+// ListMembers melayani GET /api/v1/team-members (khusus Manajer).
+func (h *Handler) ListMembers(c *gin.Context) {
+	actor, ok := currentAdmin(c)
+	if !ok {
+		return
+	}
+
+	filter, fields := parseListFilter(c)
+	if len(fields) > 0 {
+		writeFieldErrors(c, fields)
+		return
+	}
+
+	view, err := h.service.ListMembers(c.Request.Context(), actor, filter)
+	if err != nil {
+		h.handleError(c, err)
+		return
+	}
+	response.Success(c, http.StatusOK, view)
+}
+
+// Create melayani POST /api/v1/teams.
+func (h *Handler) Create(c *gin.Context) {
+	actor, ok := currentAdmin(c)
+	if !ok {
+		return
+	}
+
+	var input Input
+	if err := request.DecodeJSON(c, &input); err != nil {
+		response.Error(c, http.StatusBadRequest, response.CodeBadRequest, "Format JSON tidak valid.", nil)
+		return
+	}
+
+	view, err := h.service.Create(c.Request.Context(), actor, input)
+	if err != nil {
+		h.handleError(c, err)
+		return
+	}
+
+	c.Header("Location", "/api/v1/teams/"+view.ID)
+	response.Success(c, http.StatusCreated, view)
+}
+
+// List melayani GET /api/v1/teams.
+func (h *Handler) List(c *gin.Context) {
+	actor, ok := currentAdmin(c)
+	if !ok {
+		return
+	}
+
+	filter, fields := parseListFilter(c)
+	if len(fields) > 0 {
+		writeFieldErrors(c, fields)
+		return
+	}
+
+	view, err := h.service.List(c.Request.Context(), actor, filter)
+	if err != nil {
+		h.handleError(c, err)
+		return
+	}
+	response.Success(c, http.StatusOK, view)
+}
+
+// Get melayani GET /api/v1/teams/:id.
+func (h *Handler) Get(c *gin.Context) {
+	actor, ok := currentAdmin(c)
+	if !ok {
+		return
+	}
+	id, ok := teamID(c)
+	if !ok {
+		return
+	}
+
+	view, err := h.service.Get(c.Request.Context(), actor, id)
+	if err != nil {
+		h.handleError(c, err)
+		return
+	}
+	response.Success(c, http.StatusOK, view)
+}
+
+// Update melayani PUT /api/v1/teams/:id.
+func (h *Handler) Update(c *gin.Context) {
+	actor, ok := currentAdmin(c)
+	if !ok {
+		return
+	}
+	id, ok := teamID(c)
+	if !ok {
+		return
+	}
+
+	var input Input
+	if err := request.DecodeJSON(c, &input); err != nil {
+		response.Error(c, http.StatusBadRequest, response.CodeBadRequest, "Format JSON tidak valid.", nil)
+		return
+	}
+
+	view, err := h.service.Update(c.Request.Context(), actor, id, input)
+	if err != nil {
+		h.handleError(c, err)
+		return
+	}
+	response.Success(c, http.StatusOK, view)
+}
+
+// Delete melayani DELETE /api/v1/teams/:id.
+func (h *Handler) Delete(c *gin.Context) {
+	actor, ok := currentAdmin(c)
+	if !ok {
+		return
+	}
+	id, ok := teamID(c)
+	if !ok {
+		return
+	}
+
+	view, err := h.service.Delete(c.Request.Context(), actor, id)
+	if err != nil {
+		h.handleError(c, err)
+		return
+	}
+	response.Success(c, http.StatusOK, view)
+}
+
+func (h *Handler) handleError(c *gin.Context, err error) {
+	var validationErr *ValidationError
+	switch {
+	case errors.As(err, &validationErr):
+		writeFieldErrors(c, validationErr.Fields)
+	case errors.Is(err, ErrNotFound):
+		response.Error(c, http.StatusNotFound, response.CodeNotFound, "Tim tidak ditemukan.", nil)
+	case errors.Is(err, ErrForbidden):
+		response.Error(c, http.StatusForbidden, response.CodeForbidden, "Anda tidak memiliki akses untuk melakukan aksi ini.", nil)
+	case errors.Is(err, ErrTeamInUse):
+		response.Error(c, http.StatusConflict, response.CodeTeamInUse, "Tim masih memiliki anggota dan tidak dapat dihapus.", nil)
+	default:
+		h.logger.ErrorContext(c.Request.Context(), "permintaan tim gagal", "error", err)
+		response.Error(c, http.StatusInternalServerError, response.CodeInternalError, "Terjadi kesalahan pada server.", nil)
+	}
+}
+
+func writeFieldErrors(c *gin.Context, fields map[string]string) {
+	response.Error(
+		c,
+		http.StatusUnprocessableEntity,
+		response.CodeValidationError,
+		"Data yang dikirim tidak valid.",
+		map[string]any{"fields": fields},
+	)
+}
+
+func currentAdmin(c *gin.Context) (auth.Principal, bool) {
+	principal, ok := auth.PrincipalFromContext(c)
+	if !ok || principal.User.ID == "" {
+		c.Header("WWW-Authenticate", "Bearer")
+		response.Error(
+			c,
+			http.StatusUnauthorized,
+			response.CodeUnauthorized,
+			"Sesi tidak valid atau sudah berakhir. Silakan login kembali.",
+			nil,
+		)
+		return auth.Principal{}, false
+	}
+	return principal, true
+}
+
+func teamID(c *gin.Context) (string, bool) {
+	id := strings.ToLower(strings.TrimSpace(c.Param("id")))
+	if !isValidUUID(id) {
+		response.Error(c, http.StatusNotFound, response.CodeNotFound, "Tim tidak ditemukan.", nil)
+		return "", false
+	}
+	return id, true
+}

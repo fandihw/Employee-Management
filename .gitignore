@@ -1,0 +1,30 @@
+# Environment dan rahasia
+.env
+.env.*
+!.env.example
+
+# Build dan artefak Go
+/backend/bin/
+/backend/api
+/backend/api.exe
+/backend/migrate
+/backend/migrate.exe
+/backend/coverage.out
+*.test
+
+# Dependency frontend (untuk milestone berikutnya)
+node_modules/
+dist/
+
+# IDE dan OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Log dan file sementara
+*.log
+tmp/
+
+# Dokumen Markdown (tidak ikut di-commit)
+*.md

@@ -1,0 +1,3344 @@
+openapi: 3.0.3
+info:
+  title: Employee Management & Attendance API
+  version: 1.0.0
+  description: |
+    API backend Employee Management & Attendance System (Go + Gin + PostgreSQL).
+
+    **Kontrak umum**
+    - Endpoint autentikasi dan bisnis memakai prefix '/api/v1'; hanya 'GET /healthz' yang berada di root.
+    - Respons sukses selalu '{"data": ...}'; respons gagal '{"error": {"code", "message", "details"?}}'.
+    - Validasi field menghasilkan '422 VALIDATION_ERROR' dengan 'error.details.fields' berisi pesan per field.
+    - Autentikasi memakai header 'Authorization: Bearer <token>' dengan token opaque. Database hanya menyimpan hash SHA-256 token.
+    - Akun dengan kata sandi sementara ('must_change_password=true') hanya boleh mengakses '/auth/me', '/auth/logout', dan '/auth/change-password'; endpoint bisnis menolak '403 PASSWORD_CHANGE_REQUIRED'.
+    - Tanggal dan waktu absensi selalu ditentukan server menurut 'organization_settings.timezone'.
+    - Swagger UI tersedia di '/swagger/index.html' untuk lingkungan development/test (bukan production).
+
+    **Contoh penggunaan cepat**
+    1. 'POST /api/v1/auth/login' dengan akun demo 'admin@example.com' / 'Admin123!' (khusus lokal).
+    2. Salin 'data.token', klik **Authorize** di Swagger UI, masukkan token tersebut.
+    3. Untuk akun baru hasil 'POST /api/v1/employees', login dengan kata sandi sementara lalu panggil 'POST /api/v1/auth/change-password' sebelum memakai endpoint bisnis.
+    4. Akun demo lokal: Admin/HR 'admin@example.com' / 'Admin123!', Manajer 'manajer@example.com' / 'Manajer123!', Karyawan 'karyawan@example.com' / 'Karyawan123!'. Jangan gunakan kredensial demo di production.
+servers:
+  - url: /
+    description: 'Server saat ini (origin yang melayani API)'
+tags:
+  - name: Health
+    description: 'Pemeriksaan kesehatan layanan dan database.'
+  - name: Auth
+    description: 'Login, profil sesi saat ini, logout, dan perubahan kata sandi.'
+  - name: Absensi
+    description: 'Status hari ini, check-in/check-out, riwayat pribadi, koreksi manual Admin/HR, dan audit absensi.'
+  - name: Koreksi
+    description: 'Pengajuan koreksi absensi oleh Karyawan/Manajer, keputusan Admin/HR, dan riwayat pengajuan.'
+  - name: Karyawan
+    description: 'Manajemen akun karyawan oleh Admin/HR (kata sandi sementara, relasi tim/atasan, penonaktifan).'
+  - name: Tim
+    description: 'CRUD tim oleh Admin/HR dan daftar anggota tim untuk Manajer.'
+  - name: Jadwal Kerja
+    description: 'Pengaturan jam kerja organisasi oleh Admin/HR dan jadwal individual anggota tim oleh Manajer.'
+  - name: Dashboard
+    description: 'Ringkasan KPI dan daftar kehadiran untuk Manajer dan Admin/HR.'
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      operationId: healthCheck
+      summary: 'Cek kesehatan layanan'
+      description: 'Memeriksa proses hidup dan koneksi database (ping timeout 2 detik). Tidak membutuhkan autentikasi.'
+      security: []
+      responses:
+        '200':
+          description: 'Layanan sehat dan database dapat dijangkau.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthEnvelope'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: 'Login pengguna'
+      description: |
+        Publik. Email dinormalisasi (trim + lowercase) sebelum dicari. Password diverifikasi dengan Argon2id.
+        Field asing atau JSON rusak ditolak '400 BAD_REQUEST'.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            examples:
+              adminDemo:
+                summary: 'Admin/HR demo lokal'
+                value:
+                  email: admin@example.com
+                  password: Admin123!
+              managerDemo:
+                summary: 'Manajer demo lokal'
+                value:
+                  email: manajer@example.com
+                  password: Manajer123!
+      responses:
+        '200':
+          description: 'Login berhasil; token sesi dikembalikan sekali.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+        '403':
+          $ref: '#/components/responses/AccountInactive'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      operationId: getMe
+      summary: 'Profil pengguna dari sesi aktif'
+      description: 'Mengembalikan pengguna dari sesi Bearer yang sedang aktif beserta ringkasan tim, atasan langsung, dan zona waktu organisasi. Tetap dapat diakses saat ''must_change_password=true''.'
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Profil pengguna saat ini.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: 'Logout dan cabut sesi saat ini'
+      description: 'Mencabut sesi yang dipakai request ini. Tanpa body.'
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Logout berhasil.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/auth/change-password:
+    post:
+      tags: [Auth]
+      operationId: changePassword
+      summary: 'Ganti kata sandi pengguna'
+      description: |
+        Mengubah kata sandi Argon2id, menurunkan 'must_change_password' menjadi 'false', dan mencabut semua sesi lain
+        (sesi request ini tetap aktif). Kata sandi baru 8–128 karakter, minimal satu huruf dan satu angka, serta berbeda
+        dari kata sandi saat ini.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+            example:
+              current_password: Sementara123
+              new_password: Permanen123
+      responses:
+        '200':
+          description: 'Kata sandi berhasil diperbarui.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/attendance/today:
+    get:
+      tags: [Absensi]
+      operationId: getTodayAttendance
+      summary: 'Status absensi hari ini'
+      description: |
+        Semua role (Karyawan, Manajer, Admin/HR). Tanggal kerja dan waktu dihitung server menurut
+        'organization_settings.timezone'. Menampilkan jadwal efektif (individual diprioritaskan di atas organisasi),
+        status, aksi yang tersedia, dan snapshot jadwal. Bila shift lintas hari kemarin belum berakhir dan sudah ada
+        catatan absensi kemarin, respons memakai tanggal kerja kemarin agar check-out setelah tengah malam tetap bisa.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Status absensi hari ini.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TodayEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/attendance/history:
+    get:
+      tags: [Absensi]
+      operationId: getAttendanceHistory
+      summary: 'Riwayat absensi pribadi'
+      description: |
+        Hanya membaca catatan milik 'principal.User.ID'; parameter 'user_id' dari klien tidak pernah dipakai.
+        Filter 'month=YYYY-MM' **atau** 'from'+'to' (inklusif, keduanya wajib), saling eksklusif.
+        Urutan 'work_date DESC, id DESC'. Parameter tidak valid menghasilkan '422' dengan semua field bermasalah.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: month
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^\d{4}-(0[1-9]|1[0-2])$'
+            example: '2026-12'
+          description: 'Bulan (YYYY-MM), tidak boleh digabung dengan ''from''/''to''.'
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+          description: 'Tanggal awal rentang inklusif (YYYY-MM-DD); wajib berpasangan dengan ''to''.'
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+          description: 'Tanggal akhir rentang inklusif (YYYY-MM-DD); wajib berpasangan dengan ''from''.'
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [sudah_check_in, terlambat]
+          description: 'Filter status catatan; belum_check_in tidak pernah ada di riwayat karena riwayat hanya memuat catatan tersimpan.'
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PerPageQuery'
+      responses:
+        '200':
+          description: 'Riwayat absensi pribadi.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HistoryEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/attendance/check-in:
+    post:
+      tags: [Absensi]
+      operationId: checkIn
+      summary: 'Check-in hari ini'
+      description: |
+        Semua role. Membuat catatan absensi hari ini dengan waktu server. Gagal '409 NON_WORKING_DAY' pada hari
+        non-kerja, '409 ALREADY_CHECKED_IN' bila sudah ada catatan (termasuk saat shift lintas hari kemarin masih
+        aktif), atau '409 SCHEDULE_NOT_CONFIGURED' bila jadwal efektif tidak ada. Response memuat snapshot jadwal dan
+        status 'sudah_check_in'/'terlambat'.
+      security:
+        - bearerAuth: []
+      responses:
+        '201':
+          description: 'Check-in berhasil dicatat.'
+          headers:
+            Location:
+              schema:
+                type: string
+              description: 'Selalu ''/api/v1/attendance/today''.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TodayEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/attendance/check-out:
+    post:
+      tags: [Absensi]
+      operationId: checkOut
+      summary: 'Check-out hari ini'
+      description: |
+        Semua role. Mengisi 'check_out_at' pada absensi hari ini tanpa mengubah status ('sudah_check_in'/'terlambat').
+        Untuk shift lintas hari, check-out setelah tengah malam selama shift kemarin belum berakhir mengisi catatan
+        tanggal kerja kemarin. Gagal '409 NOT_CHECKED_IN' bila belum check-in dan '409 ALREADY_CHECKED_OUT' bila sudah
+        check-out.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Check-out berhasil dicatat.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TodayEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/attendance/manual-corrections:
+    post:
+      tags: [Absensi]
+      operationId: createManualCorrection
+      summary: 'Koreksi manual absensi (Admin/HR)'
+      description: |
+        Hanya Admin/HR. Membuat absensi baru atau mengganti penuh 'check_in_at'/'check_out_at' pada
+        '(employee_id, work_date)' beserta alasan wajib. Absensi baru memakai snapshot jadwal efektif tanggal tersebut;
+        absensi lama memakai snapshot jadwal tersimpan. Status dihitung ulang dengan aturan keterlambatan yang sama.
+        Selalu menulis 'attendance_audit_logs' dengan 'action=koreksi_manual' dalam transaksi yang sama; tidak membuat
+        'correction_requests'. 'check_out_at' null/omitted berarti belum check-out (mengganti nilai lama).
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ManualCorrectionInput'
+            example:
+              employee_id: 22222222-2222-4222-8222-222222222222
+              work_date: '2026-12-28'
+              check_in_at: '2026-12-28T08:10:00+07:00'
+              check_out_at: '2026-12-28T17:00:00+07:00'
+              reason: Karyawan lupa check-in, dikoreksi Admin/HR
+      responses:
+        '201':
+          description: 'Absensi baru berhasil dibuat.'
+          headers:
+            Location:
+              schema:
+                type: string
+                example: /api/v1/attendance/audit-logs?attendance_id=66666666-6666-4666-8666-666666666666
+              description: 'Tautan ke daftar audit log untuk absensi yang dibuat.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManualCorrectionEnvelope'
+        '200':
+          description: 'Absensi yang sudah ada berhasil diperbarui.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManualCorrectionEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/attendance/audit-logs:
+    get:
+      tags: [Absensi]
+      operationId: listAttendanceAuditLogs
+      summary: 'Daftar audit trail absensi (Admin/HR)'
+      description: |
+        Hanya Admin/HR. Menampilkan audit koreksi manual ('koreksi_manual') dan koreksi pengajuan
+        ('koreksi_pengajuan'), urut 'created_at DESC, id DESC'. Filter 'from'/'to' inklusif pada 'work_date'.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: employee_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+          description: 'Filter UUID karyawan subjek absensi.'
+        - name: attendance_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+          description: 'Filter UUID absensi.'
+        - name: action
+          in: query
+          schema:
+            type: string
+            enum: [koreksi_manual, koreksi_pengajuan]
+          description: 'Filter aksi audit.'
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date
+          description: 'Tanggal kerja awal inklusif (YYYY-MM-DD).'
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date
+          description: 'Tanggal kerja akhir inklusif (YYYY-MM-DD); tidak boleh sebelum ''from''.'
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PerPageQuery'
+      responses:
+        '200':
+          description: 'Daftar audit log absensi.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditLogListEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/attendance/records:
+    get:
+      tags: [Absensi]
+      operationId: listAttendanceRecords
+      summary: 'Daftar catatan absensi seluruh/anggota tim (Admin/HR, Manajer)'
+      description: |
+        Admin/HR melihat seluruh catatan absensi; Manajer hanya anggota tim dengan 'manager_id' = dirinya **dan**
+        'team_id' sama (parameter 'team_id' tidak bisa memperluas scope). Karyawan ditolak '403 FORBIDDEN'.
+        Semua filter opsional: 'search' (nama/email/kode karyawan), 'from'/'to' inklusif pada tanggal kerja,
+        'status', 'team_id' (Admin/HR), 'corrected=true' (hanya catatan dengan 'has_correction=true').
+        Urutan 'work_date DESC, check_in_at DESC, id DESC'. Waktu dikembalikan dalam zona waktu organisasi.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: search
+          in: query
+          schema:
+            type: string
+            maxLength: 100
+        - name: employee_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+          description: 'Filter UUID karyawan subjek absensi.'
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date
+          description: 'Tanggal kerja awal inklusif (YYYY-MM-DD).'
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date
+          description: 'Tanggal kerja akhir inklusif (YYYY-MM-DD); tidak boleh sebelum ''from''.'
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [sudah_check_in, terlambat]
+        - name: team_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: corrected
+          in: query
+          schema:
+            type: boolean
+          description: 'true hanya menampilkan catatan yang pernah dikoreksi.'
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PerPageQuery'
+      responses:
+        '200':
+          description: 'Daftar catatan absensi.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AttendanceRecordsEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/attendance/records/{id}:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [Absensi]
+      operationId: getAttendanceRecord
+      summary: 'Detail satu catatan absensi beserta snapshot jadwal, audit, dan koreksi terkait'
+      description: |
+        Admin/HR boleh semua catatan; Manajer hanya anggota tim yang dibimbingnya; Karyawan hanya catatannya
+        sendiri. Setiap role juga boleh membaca detail catatan absensinya sendiri. Catatan di luar scope atau id
+        tidak valid dijawab '404 NOT_FOUND'.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Detail catatan absensi.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AttendanceRecordDetailEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/corrections:
+    post:
+      tags: [Koreksi]
+      operationId: createCorrection
+      summary: 'Buat pengajuan koreksi absensi'
+      description: |
+        Semua role. Tanpa 'employee_id' atau 'employee_id' = diri sendiri berarti pengajuan pribadi. Manajer dapat
+        mengisi 'employee_id' anggota tim yang dibimbingnya ('manager_id' = dirinya **dan** 'team_id' sama); di luar
+        scope ditolak '403 FORBIDDEN'. Satu pengajuan 'menunggu' per '(employee_id, work_date, problem_type)'.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CorrectionCreateInput'
+            example:
+              work_date: '2026-12-28'
+              problem_type: lupa_check_in
+              proposed_check_in_at: '2026-12-28T08:00:00+07:00'
+              reason: Lupa check-in
+      responses:
+        '201':
+          description: 'Pengajuan koreksi dibuat dengan status ''menunggu''.'
+          headers:
+            Location:
+              schema:
+                type: string
+                example: /api/v1/corrections/11111111-1111-4111-8111-111111111111
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CorrectionEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    get:
+      tags: [Koreksi]
+      operationId: listCorrections
+      summary: 'Daftar pengajuan koreksi sesuai scope'
+      description: |
+        Karyawan melihat pengajuan pribadinya; Manajer melihat pengajuan pribadi dan anggota tim yang dibimbingnya;
+        Admin/HR melihat semua. Filter 'status', 'employee_id', 'team_id', 'search' (nama/email pemohon), dan
+        'from'/'to' (rentang tanggal absensi, inklusif) adalah tambahan di atas scope role. Urutan
+        'created_at DESC, id DESC'.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [menunggu, disetujui, ditolak]
+        - name: employee_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: team_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+          description: 'Filter tim pemohon; tidak memperluas scope role.'
+        - name: search
+          in: query
+          schema:
+            type: string
+            maxLength: 100
+          description: 'Cari nama atau email pemohon.'
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date
+          description: 'Tanggal absensi awal inklusif (YYYY-MM-DD).'
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date
+          description: 'Tanggal absensi akhir inklusif (YYYY-MM-DD); tidak boleh sebelum ''from''.'
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PerPageQuery'
+      responses:
+        '200':
+          description: 'Daftar pengajuan koreksi.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CorrectionListEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/corrections/{id}:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [Koreksi]
+      operationId: getCorrection
+      summary: 'Detail satu pengajuan koreksi'
+      description: 'Scope akses sama dengan daftar (pemilik, Manajer pembimbing, Admin/HR). Di luar scope/tidak ada → ''404''.'
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Detail pengajuan koreksi beserta ''current_attendance''.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CorrectionEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    put:
+      tags: [Koreksi]
+      operationId: updateCorrection
+      summary: 'Ubah pengajuan koreksi oleh Manajer'
+      description: |
+        Hanya Manajer, hanya pengajuan berstatus 'menunggu' milik anggota tim yang dibimbingnya (bukan pengajuan
+        pribadinya). Field 'employee_id' tidak boleh dikirim.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CorrectionUpdateInput'
+            example:
+              work_date: '2026-12-28'
+              problem_type: lupa_check_in
+              proposed_check_in_at: '2026-12-28T08:05:00+07:00'
+              reason: Diperbarui manajer
+      responses:
+        '200':
+          description: 'Pengajuan koreksi diperbarui.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CorrectionEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/corrections/{id}/histories:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [Koreksi]
+      operationId: getCorrectionHistories
+      summary: 'Riwayat audit satu pengajuan koreksi'
+      description: |
+        Scope akses sama dengan 'GET /api/v1/corrections/{id}'. Urutan 'created_at ASC, id ASC'. Aksi: 'created',
+        'updated', 'approved', 'rejected'; 'changes' berisi JSON before/after apa adanya.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Riwayat pengajuan koreksi.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HistoriesEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/corrections/{id}/decision:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    post:
+      tags: [Koreksi]
+      operationId: decideCorrection
+      summary: 'Putuskan pengajuan koreksi (Admin/HR)'
+      description: |
+        Hanya Admin/HR. 'approve' menerapkan perubahan absensi secara atomik dengan row lock, memeriksa ulang kondisi
+        absensi ('409 CORRECTION_NOT_APPLICABLE' bila berubah), menulis 'attendance_audit_logs' dan riwayat 'approved'.
+        'reject' wajib 'decision_note' dan tidak mengubah absensi. Pengajuan yang sudah diputuskan → '409 CORRECTION_NOT_PENDING'.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CorrectionDecisionInput'
+            examples:
+              approve:
+                summary: 'Setujui pengajuan'
+                value:
+                  decision: approve
+                  decision_note: Sesuai catatan
+              reject:
+                summary: 'Tolak pengajuan'
+                value:
+                  decision: reject
+                  decision_note: Data absensi sudah sesuai
+      responses:
+        '200':
+          description: 'Keputusan tersimpan dan (bila approve) absensi diperbarui.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CorrectionEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/employees:
+    post:
+      tags: [Karyawan]
+      operationId: createEmployee
+      summary: 'Buat akun karyawan (Admin/HR)'
+      description: |
+        Hanya Admin/HR. Membuat akun dengan kata sandi sementara acak 16 karakter (hanya dikembalikan **sekali** di
+        'data.temporary_password'), 'must_change_password=true', dan 'created_by' = Admin/HR pembuat. Validasi relasi:
+        'role=manajer' wajib 'team_id'; 'manager_id' harus Manajer aktif satu tim; tanpa self-manager/siklus; email dan
+        'employee_code' unik case-insensitive.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmployeeInput'
+            example:
+              name: Karyawan Baru
+              email: karyawan.baru@example.com
+              role: karyawan
+              status: active
+              team_id: b0836217-5fe1-4bad-a17c-dda26902e4bb
+              manager_id: 34673d2a-2598-4b85-b4c6-fba1b965ff38
+              employee_code: EMP-002
+              position: Staf Operasional
+      responses:
+        '201':
+          description: 'Akun dibuat; kata sandi sementara hanya dikembalikan di respons ini.'
+          headers:
+            Location:
+              schema:
+                type: string
+                example: /api/v1/employees/885d562b-6172-44e8-8b4a-424e481c28ad
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateEmployeeEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    get:
+      tags: [Karyawan]
+      operationId: listEmployees
+      summary: 'Daftar akun karyawan (Admin/HR)'
+      description: 'Urutan ''name ASC, id ASC''. Filter ''search'' literal case-insensitive pada nama/email/kode. Halaman di luar jangkauan mengembalikan ''200'' dengan ''items: []''.'
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: search
+          in: query
+          schema:
+            type: string
+            maxLength: 100
+        - name: role
+          in: query
+          schema:
+            type: string
+            enum: [karyawan, manajer, admin_hr]
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [active, inactive, pending_activation]
+        - name: team_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: manager_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PerPageQuery'
+      responses:
+        '200':
+          description: 'Daftar akun karyawan.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmployeeListEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/employees/{id}:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [Karyawan]
+      operationId: getEmployee
+      summary: 'Detail akun karyawan (Admin/HR)'
+      description: 'UUID tidak valid atau tidak ditemukan → ''404 NOT_FOUND''.'
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Detail akun karyawan.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmployeeEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    put:
+      tags: [Karyawan]
+      operationId: updateEmployee
+      summary: 'Ubah akun karyawan (Admin/HR)'
+      description: |
+        Pengganti penuh data akun (tanpa kata sandi). 'status' wajib 'active'/'inactive'; 'manajer' wajib punya tim;
+        Admin/HR tidak dapat menonaktifkan/menurunkan role akun sendiri dan minimal satu Admin/HR aktif harus tersisa;
+        Manajer dengan bawahan dilindungi. Mengubah status menjadi 'inactive' mencabut semua sesi aktif.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmployeeInput'
+            example:
+              name: Karyawan Baru
+              email: karyawan.baru@example.com
+              role: karyawan
+              status: active
+              team_id: b0836217-5fe1-4bad-a17c-dda26902e4bb
+              manager_id: 34673d2a-2598-4b85-b4c6-fba1b965ff38
+              employee_code: EMP-002
+              position: Senior Staf
+      responses:
+        '200':
+          description: 'Akun diperbarui.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmployeeEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/employees/{id}/deactivate:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    post:
+      tags: [Karyawan]
+      operationId: deactivateEmployee
+      summary: 'Nonaktifkan akun karyawan (Admin/HR)'
+      description: 'Idempoten untuk akun yang sudah ''inactive''. Mencabut semua sesi aktif dalam transaksi yang sama; tidak menghapus riwayat absensi/koreksi.'
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Akun berstatus ''inactive''.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmployeeEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/teams:
+    post:
+      tags: [Tim]
+      operationId: createTeam
+      summary: 'Buat tim (Admin/HR)'
+      description: 'Hanya Admin/HR. Nama wajib 1–100 karakter dan unik case-insensitive; deskripsi opsional maks 1000 karakter. ''created_by'' diisi Admin/HR pembuat.'
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TeamInput'
+            example:
+              name: Tim Baru
+              description: 'Tim operasional lapangan'
+      responses:
+        '201':
+          description: 'Tim dibuat.'
+          headers:
+            Location:
+              schema:
+                type: string
+                example: /api/v1/teams/b0836217-5fe1-4bad-a17c-dda26902e4bb
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeamEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    get:
+      tags: [Tim]
+      operationId: listTeams
+      summary: 'Daftar tim (Admin/HR)'
+      description: 'Urutan ''name ASC, id ASC''. ''search'' mencari substring literal case-insensitive pada nama/deskripsi. Setiap item memuat ''member_count''.'
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: search
+          in: query
+          schema:
+            type: string
+            maxLength: 100
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PerPageQuery'
+      responses:
+        '200':
+          description: 'Daftar tim.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeamListEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/teams/{id}:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [Tim]
+      operationId: getTeam
+      summary: 'Detail tim (Admin/HR)'
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Detail tim.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeamEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    put:
+      tags: [Tim]
+      operationId: updateTeam
+      summary: 'Ubah tim (Admin/HR)'
+      description: 'Pengganti penuh nama dan deskripsi. Deskripsi yang tidak dikirim/''null'' mengosongkan deskripsi.'
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TeamInput'
+            example:
+              name: Tim Diperbarui
+              description: 'Deskripsi baru'
+      responses:
+        '200':
+          description: 'Tim diperbarui.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeamEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    delete:
+      tags: [Tim]
+      operationId: deleteTeam
+      summary: 'Hapus tim kosong (Admin/HR)'
+      description: 'Hanya menghapus tim yang belum memiliki anggota. Tim beranggota ditolak ''409 TEAM_IN_USE''.'
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Tim kosong dihapus.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeamDeleteEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/team-members:
+    get:
+      tags: [Tim]
+      operationId: listTeamMembers
+      summary: 'Daftar anggota tim Manajer'
+      description: |
+        Hanya Manajer. Scope dari principal: pengguna dengan 'manager_id' = Manajer tersebut **dan** 'team_id' = tim
+        Manajer (bukan dirinya sendiri). Hanya baca; tidak memberi akses kelola akun. Anggota nonaktif tetap tampil
+        dengan field 'status'.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: search
+          in: query
+          schema:
+            type: string
+            maxLength: 100
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PerPageQuery'
+      responses:
+        '200':
+          description: 'Daftar anggota tim.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberListEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/work-schedules/organization:
+    get:
+      tags: [Jadwal Kerja]
+      operationId: getOrganizationSchedule
+      summary: 'Baca jadwal organisasi (Admin/HR)'
+      description: 'Mengembalikan jadwal organisasi terbuka (bisa ''null'' bila belum ada) dan zona waktu organisasi saat ini.'
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Jadwal organisasi dan zona waktu.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationScheduleEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    put:
+      tags: [Jadwal Kerja]
+      operationId: updateOrganizationSchedule
+      summary: 'Ubah jadwal organisasi (Admin/HR)'
+      description: |
+        Validasi: 'work_start'/'work_end' 'HH:MM' dan 'work_end != work_start' ('work_end' < 'work_start' berarti shift lintas hari yang berakhir pada hari berikutnya); toleransi 0–240; 'work_days' tidak kosong,
+        unik, 1–7; 'timezone' IANA valid. Dalam satu transaksi memperbarui 'organization_settings.timezone' dan
+        'work_schedules' scope organisasi, memakai versi 'effective_from'/'effective_to', dan menulis
+        'work_schedule_audit_logs'. Tanggal efektif ditentukan server (hari ini di zona waktu baru).
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrganizationScheduleInput'
+            example:
+              work_start: '08:30'
+              work_end: '17:30'
+              late_tolerance_minutes: 20
+              work_days: [1, 2, 3, 4, 5]
+              timezone: Asia/Jakarta
+      responses:
+        '200':
+          description: 'Jadwal organisasi terbaru.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationScheduleEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/work-schedules/individual:
+    get:
+      tags: [Jadwal Kerja]
+      operationId: listIndividualSchedules
+      summary: 'Daftar jadwal individual anggota tim / seluruh karyawan (Manajer, Admin/HR)'
+      description: |
+        Admin/HR: seluruh karyawan yang memiliki jadwal individual terbuka (''effective_to IS NULL'').
+        Manajer: seluruh anggota tim aktif dengan ''manager_id'' = dirinya dan ''team_id'' sama, masing-masing dengan
+        jadwal individual (''null'' berarti memakai jadwal organisasi). Karyawan ditolak '403 FORBIDDEN'.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Daftar jadwal individual beserta jadwal organisasi.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IndividualScheduleListEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/work-schedules/individual/{employee_id}:
+    parameters:
+      - $ref: '#/components/parameters/PathEmployeeID'
+    get:
+      tags: [Jadwal Kerja]
+      operationId: getIndividualSchedule
+      summary: 'Baca jadwal individual anggota tim (Manajer)'
+      description: 'Hanya Manajer untuk anggota tim dengan ''manager_id'' = dirinya dan ''team_id'' sama. Di luar scope/tidak ditemukan → ''404''.'
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Jadwal individual terbuka (atau ''null'') beserta jadwal organisasi dan identitas anggota.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IndividualScheduleEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    put:
+      tags: [Jadwal Kerja]
+      operationId: putIndividualSchedule
+      summary: 'Buat/perbarui jadwal individual anggota tim (Manajer)'
+      description: |
+        Hanya Manajer untuk anggota tim yang dibimbingnya. Tanpa 'timezone' (field itu dianggap asing → '400'); jadwal
+        individual mewarisi 'organization_settings.timezone'. Versi lama ditutup dan versi baru dibuat sesuai tanggal
+        efektif; perubahan pada hari yang sama memperbarui baris di tempat. Semua perubahan diaudit.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IndividualScheduleInput'
+            example:
+              work_start: '07:00'
+              work_end: '15:00'
+              late_tolerance_minutes: 10
+              work_days: [1, 2, 3, 4, 5]
+      responses:
+        '200':
+          description: 'Jadwal individual terbaru.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IndividualScheduleEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    delete:
+      tags: [Jadwal Kerja]
+      operationId: deleteIndividualSchedule
+      summary: 'Nonaktifkan jadwal individual (Manajer)'
+      description: |
+        Mengembalikan anggota ke jadwal organisasi; idempoten. Bila jadwal baru dibuat hari ini dan belum dipakai
+        absensi, baris dihapus agar langsung tidak berlaku; bila sudah direferensikan absensi, ditutup mulai besok.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 'Jadwal individual terbaru (biasanya ''schedule: null'').'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IndividualScheduleEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/work-schedules/audit-logs:
+    get:
+      tags: [Jadwal Kerja]
+      operationId: listWorkScheduleAuditLogs
+      summary: 'Riwayat perubahan jadwal kerja (Admin/HR)'
+      description: 'Hanya Admin/HR. Menampilkan work_schedule_audit_logs terbaru (''created_at DESC, id DESC'') dengan nilai sebelum/sesudah.'
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: scope
+          in: query
+          schema:
+            type: string
+            enum: [organization, individual]
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PerPageQuery'
+      responses:
+        '200':
+          description: 'Daftar audit jadwal.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScheduleAuditLogListEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/v1/dashboard:
+    get:
+      tags: [Dashboard]
+      operationId: getDashboard
+      summary: 'Dashboard kehadiran Manajer/Admin/HR'
+      description: |
+        Manajer dan Admin/HR. Scope dari principal: Admin/HR seluruh pengguna aktif organisasi; Manajer pengguna aktif
+        dengan 'manager_id' = dirinya **dan** 'team_id' sama. KPI dihitung dari absensi tersimpan pada tanggal konteks
+        dan tidak terpengaruh filter daftar: 'sudah_check_in' mencakup semua catatan, 'terlambat' adalah subset
+        'sudah_check_in', 'belum_check_in' adalah eligible tanpa catatan. Filter daftar 'status=sudah_check_in' mencakup
+        catatan terlambat. Karyawan ditolak '403 FORBIDDEN'.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: date
+          in: query
+          schema:
+            type: string
+            format: date
+          description: 'Tanggal konteks (YYYY-MM-DD); default hari ini menurut zona waktu organisasi.'
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [belum_check_in, sudah_check_in, terlambat]
+        - name: search
+          in: query
+          schema:
+            type: string
+            maxLength: 100
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PerPageQuery'
+      responses:
+        '200':
+          description: 'Ringkasan KPI dan daftar status karyawan.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DashboardEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque token
+      description: |
+        Token sesi opaque dari 'POST /api/v1/auth/login' (64 karakter hex). Kirim pada header
+        'Authorization: Bearer <token>'. Server hanya menyimpan hash SHA-256 token di database.
+  parameters:
+    PathID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: 'UUID resource. Nilai bukan UUID atau tidak ditemukan dijawab ''404 NOT_FOUND''.'
+    PathEmployeeID:
+      name: employee_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: 'UUID anggota tim. Bukan UUID, bukan anggota tim Manajer, atau Manajer sendiri dijawab ''404 NOT_FOUND''.'
+    PageQuery:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+      description: 'Halaman (minimal 1).'
+    PerPageQuery:
+      name: per_page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 10
+      description: 'Jumlah item per halaman (1–100).'
+  responses:
+    BadRequest:
+      description: 'Format request tidak valid (JSON rusak, body kosong, field asing, atau body > 1 MiB) — ''BAD_REQUEST''.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: BAD_REQUEST
+              message: Format JSON tidak valid.
+    ValidationError:
+      description: 'Validasi field gagal — ''VALIDATION_ERROR''; detail per field ada di ''error.details.fields''.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: Data yang dikirim tidak valid.
+              details:
+                fields:
+                  email: Email tidak valid.
+                  reason: Alasan wajib diisi.
+    Unauthorized:
+      description: 'Sesi tidak valid, tidak ada, sudah dicabut, kedaluwarsa, atau akun tidak aktif — ''UNAUTHORIZED'' dengan header ''WWW-Authenticate: Bearer''.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: UNAUTHORIZED
+              message: Sesi tidak valid atau sudah berakhir. Silakan login kembali.
+    InvalidCredentials:
+      description: 'Email tidak terdaftar atau kata sandi salah — ''INVALID_CREDENTIALS'' (pesan sama untuk keduanya).'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: INVALID_CREDENTIALS
+              message: Email atau kata sandi salah.
+    AccountInactive:
+      description: 'Kredensial benar tetapi akun tidak aktif — ''ACCOUNT_INACTIVE''.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: ACCOUNT_INACTIVE
+              message: Akun Anda tidak aktif. Hubungi Admin/HR.
+    Forbidden:
+      description: |
+        Role tidak diizinkan ('FORBIDDEN'), di luar scope data, atau kata sandi sementara belum diganti
+        ('PASSWORD_CHANGE_REQUIRED').
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            forbidden:
+              summary: 'Role/scope tidak diizinkan'
+              value:
+                error:
+                  code: FORBIDDEN
+                  message: Anda tidak memiliki akses ke resource ini.
+            passwordChangeRequired:
+              summary: 'Masih memakai kata sandi sementara'
+              value:
+                error:
+                  code: PASSWORD_CHANGE_REQUIRED
+                  message: Anda harus mengganti kata sandi sementara sebelum melanjutkan.
+    NotFound:
+      description: 'Resource tidak ditemukan atau UUID tidak valid — ''NOT_FOUND''.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: NOT_FOUND
+              message: Resource tidak ditemukan.
+    Conflict:
+      description: |
+        Konflik domain (409). Kode yang mungkin tergantung endpoint: 'SCHEDULE_NOT_CONFIGURED', 'NON_WORKING_DAY',
+        'ALREADY_CHECKED_IN', 'NOT_CHECKED_IN', 'ALREADY_CHECKED_OUT', 'DUPLICATE_CORRECTION', 'CORRECTION_NOT_PENDING',
+        'CORRECTION_NOT_APPLICABLE', 'TEAM_IN_USE'.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            scheduleNotConfigured:
+              summary: 'Jadwal/organisasi belum dikonfigurasi'
+              value:
+                error:
+                  code: SCHEDULE_NOT_CONFIGURED
+                  message: Jadwal kerja belum dikonfigurasi. Hubungi Admin/HR.
+            alreadyCheckedIn:
+              summary: 'Sudah check-in'
+              value:
+                error:
+                  code: ALREADY_CHECKED_IN
+                  message: Anda sudah melakukan check-in hari ini.
+            duplicateCorrection:
+              summary: 'Pengajuan menunggu duplikat'
+              value:
+                error:
+                  code: DUPLICATE_CORRECTION
+                  message: Masih ada pengajuan menunggu dengan tanggal dan jenis masalah yang sama.
+            correctionNotApplicable:
+              summary: 'Kondisi absensi berubah saat approval'
+              value:
+                error:
+                  code: CORRECTION_NOT_APPLICABLE
+                  message: Pengajuan tidak dapat diterapkan karena data absensi pada tanggal tersebut sudah berubah atau tidak sesuai.
+            teamInUse:
+              summary: 'Tim masih memiliki anggota'
+              value:
+                error:
+                  code: TEAM_IN_USE
+                  message: Tim masih memiliki anggota dan tidak dapat dihapus.
+    InternalServerError:
+      description: 'Kegagalan internal tanpa detail rahasia; detail hanya dicatat di log server — ''INTERNAL_SERVER_ERROR''.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: INTERNAL_SERVER_ERROR
+              message: Terjadi kesalahan pada server.
+    ServiceUnavailable:
+      description: 'Database tidak dapat dijangkau saat health check — ''SERVICE_UNAVAILABLE'' dengan detail payload health.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: SERVICE_UNAVAILABLE
+              message: Layanan belum siap.
+              details:
+                status: unavailable
+                service: employee-management-api
+                version: dev
+                checks:
+                  database: down
+                timestamp: '2026-12-29T07:44:06Z'
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              example: VALIDATION_ERROR
+            message:
+              type: string
+              example: Data yang dikirim tidak valid.
+            details:
+              nullable: true
+              description: 'Detail opsional, misalnya ''{"fields": {"email": "..."}}'' atau payload health check.'
+    Message:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+          example: Logout berhasil.
+    MessageEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/Message'
+    HealthPayload:
+      type: object
+      required: [status, service, version, checks, timestamp]
+      properties:
+        status:
+          type: string
+          enum: [ok, unavailable]
+        service:
+          type: string
+          example: employee-management-api
+        version:
+          type: string
+          example: dev
+        checks:
+          type: object
+          additionalProperties:
+            type: string
+          example:
+            database: up
+        timestamp:
+          type: string
+          format: date-time
+    HealthEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/HealthPayload'
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 255
+          example: admin@example.com
+        password:
+          type: string
+          format: password
+          example: Admin123!
+    ChangePasswordRequest:
+      type: object
+      required: [current_password, new_password]
+      properties:
+        current_password:
+          type: string
+          format: password
+          example: Sementara123
+        new_password:
+          type: string
+          format: password
+          minLength: 8
+          maxLength: 128
+          description: 'Minimal satu huruf dan satu angka; harus berbeda dari kata sandi saat ini.'
+          example: Permanen123
+    User:
+      type: object
+      required: [id, name, email, role, status, must_change_password, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum: [karyawan, manajer, admin_hr]
+        status:
+          type: string
+          enum: [pending_activation, active, inactive]
+        employee_code:
+          type: string
+          nullable: true
+        position:
+          type: string
+          nullable: true
+        team_id:
+          type: string
+          format: uuid
+          nullable: true
+        manager_id:
+          type: string
+          format: uuid
+          nullable: true
+        must_change_password:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    UserEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/User'
+    ManagerSummary:
+      type: object
+      required: [id, name, email]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+    Profile:
+      allOf:
+        - $ref: '#/components/schemas/User'
+        - type: object
+          required: [team, manager, organization_timezone]
+          properties:
+            team:
+              allOf:
+                - $ref: '#/components/schemas/TeamSummary'
+              nullable: true
+            manager:
+              allOf:
+                - $ref: '#/components/schemas/ManagerSummary'
+              nullable: true
+            organization_timezone:
+              type: string
+              example: Asia/Jakarta
+    ProfileEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/Profile'
+    LoginResponse:
+      type: object
+      required: [token, token_type, expires_at, user]
+      properties:
+        token:
+          type: string
+          description: 'Token sesi opaque 64 karakter hex; hanya dikembalikan sekali saat login.'
+          example: 7f2c8f0d9b1a4c3e8a6f5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a
+        token_type:
+          type: string
+          example: Bearer
+        expires_at:
+          type: string
+          format: date-time
+          example: '2026-12-30T07:57:18Z'
+        user:
+          $ref: '#/components/schemas/User'
+    LoginEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/LoginResponse'
+    Pagination:
+      type: object
+      required: [page, per_page, total_items, total_pages, has_previous, has_next]
+      properties:
+        page:
+          type: integer
+          example: 1
+        per_page:
+          type: integer
+          example: 10
+        total_items:
+          type: integer
+          format: int64
+          example: 1
+        total_pages:
+          type: integer
+          example: 1
+        has_previous:
+          type: boolean
+        has_next:
+          type: boolean
+    UserSummary:
+      type: object
+      required: [id, name, email]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+    RoleUserSummary:
+      type: object
+      required: [id, name, email, role]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum: [karyawan, manajer, admin_hr]
+    TeamSummary:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+    ScheduleView:
+      type: object
+      required: [id, scope, work_start, work_end, late_tolerance_minutes, late_after, work_days, timezone, effective_from, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        scope:
+          type: string
+          enum: [organization, individual]
+        employee:
+          allOf:
+            - $ref: '#/components/schemas/UserSummary'
+          nullable: true
+          description: 'Terisi untuk jadwal individual.'
+        work_start:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+          example: '08:00'
+        work_end:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+          example: '17:00'
+        late_tolerance_minutes:
+          type: integer
+          minimum: 0
+          maximum: 240
+          example: 15
+        late_after:
+          type: string
+          pattern: '^\d{2}:\d{2}$'
+          example: '08:15'
+        work_days:
+          type: array
+          items:
+            type: integer
+            minimum: 1
+            maximum: 7
+          example: [1, 2, 3, 4, 5]
+        timezone:
+          type: string
+          example: Asia/Jakarta
+          description: 'Untuk jadwal individual selalu sama dengan zona waktu organisasi yang diwarisi.'
+        effective_from:
+          type: string
+          format: date
+        effective_to:
+          type: string
+          format: date
+          nullable: true
+        created_by:
+          allOf:
+            - $ref: '#/components/schemas/UserSummary'
+          nullable: true
+        updated_by:
+          allOf:
+            - $ref: '#/components/schemas/UserSummary'
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    TodayView:
+      type: object
+      required: [work_date, server_time, timezone, is_workday, status, has_correction, can_check_in, can_check_out, schedule]
+      properties:
+        work_date:
+          type: string
+          format: date
+          description: 'Tanggal kerja aktif (hari ini, atau tanggal kerja kemarin selama shift lintas hari belum berakhir).'
+        server_time:
+          type: string
+          format: date-time
+        timezone:
+          type: string
+        is_workday:
+          type: boolean
+        status:
+          type: string
+          enum: [belum_check_in, sudah_check_in, terlambat]
+        check_in_at:
+          type: string
+          format: date-time
+          nullable: true
+        check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+        has_correction:
+          type: boolean
+        can_check_in:
+          type: boolean
+        can_check_out:
+          type: boolean
+        schedule:
+          $ref: '#/components/schemas/ScheduleView'
+    TodayEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/TodayView'
+    HistoryItem:
+      type: object
+      required: [id, work_date, check_in_at, status, has_correction]
+      properties:
+        id:
+          type: string
+          format: uuid
+        work_date:
+          type: string
+          format: date
+        check_in_at:
+          type: string
+          format: date-time
+        check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+        status:
+          type: string
+          enum: [sudah_check_in, terlambat]
+        has_correction:
+          type: boolean
+    HistoryFilterView:
+      type: object
+      properties:
+        month:
+          type: string
+          nullable: true
+        from:
+          type: string
+          format: date
+          nullable: true
+        to:
+          type: string
+          format: date
+          nullable: true
+        status:
+          type: string
+          nullable: true
+          enum: [sudah_check_in, terlambat, null]
+        timezone:
+          type: string
+    HistoryView:
+      type: object
+      required: [items, pagination, filter]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/HistoryItem'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+        filter:
+          $ref: '#/components/schemas/HistoryFilterView'
+    HistoryEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/HistoryView'
+    SnapshotView:
+      type: object
+      required: [work_schedule_id, schedule_scope, scheduled_start, scheduled_end, late_tolerance_minutes, timezone]
+      properties:
+        work_schedule_id:
+          type: string
+          format: uuid
+        schedule_scope:
+          type: string
+          enum: [organization, individual]
+        scheduled_start:
+          type: string
+          example: '08:00'
+        scheduled_end:
+          type: string
+          example: '17:00'
+        late_tolerance_minutes:
+          type: integer
+          example: 15
+        timezone:
+          type: string
+          example: Asia/Jakarta
+    AttendanceDetailView:
+      type: object
+      required: [id, employee, work_date, check_in_at, status, source, has_correction, schedule]
+      properties:
+        id:
+          type: string
+          format: uuid
+        employee:
+          $ref: '#/components/schemas/RoleUserSummary'
+        work_date:
+          type: string
+          format: date
+        check_in_at:
+          type: string
+          format: date-time
+        check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+        status:
+          type: string
+          enum: [sudah_check_in, terlambat]
+        source:
+          type: string
+          enum: [web, koreksi_manual, koreksi_pengajuan]
+        has_correction:
+          type: boolean
+        schedule:
+          $ref: '#/components/schemas/SnapshotView'
+    ManualCorrectionInput:
+      type: object
+      required: [employee_id, work_date, check_in_at, reason]
+      properties:
+        employee_id:
+          type: string
+          format: uuid
+          description: 'UUID karyawan; harus ada (404 bila tidak ditemukan).'
+        work_date:
+          type: string
+          format: date
+          description: 'Tidak boleh di masa depan menurut tanggal hari ini di zona waktu organisasi.'
+        check_in_at:
+          type: string
+          format: date-time
+          description: 'RFC3339 dengan offset, harus pada ''work_date'' (zona waktu organisasi) dan tidak di masa depan.'
+          example: '2026-12-28T08:10:00+07:00'
+        check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 'Opsional; RFC3339 pada ''work_date'', tidak di masa depan, dan setelah ''check_in_at''. Null berarti belum check-out (pengganti penuh).'
+          example: '2026-12-28T17:00:00+07:00'
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          example: Karyawan lupa check-in, dikoreksi Admin/HR
+    AuditLogView:
+      type: object
+      required: [id, attendance_id, work_date, employee, actor, action, reason, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 10
+        attendance_id:
+          type: string
+          format: uuid
+        work_date:
+          type: string
+          format: date
+        employee:
+          $ref: '#/components/schemas/RoleUserSummary'
+        actor:
+          $ref: '#/components/schemas/RoleUserSummary'
+        action:
+          type: string
+          enum: [koreksi_manual, koreksi_pengajuan]
+        old_check_in_at:
+          type: string
+          format: date-time
+          nullable: true
+        new_check_in_at:
+          type: string
+          format: date-time
+          nullable: true
+        old_check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+        new_check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+        old_status:
+          type: string
+          nullable: true
+          enum: [sudah_check_in, terlambat]
+        new_status:
+          type: string
+          nullable: true
+          enum: [sudah_check_in, terlambat]
+        reason:
+          type: string
+        correction_request_id:
+          type: string
+          format: uuid
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+    ManualCorrectionResult:
+      type: object
+      required: [action, attendance, audit_log]
+      properties:
+        action:
+          type: string
+          enum: [created, updated]
+        attendance:
+          $ref: '#/components/schemas/AttendanceDetailView'
+        audit_log:
+          $ref: '#/components/schemas/AuditLogView'
+    ManualCorrectionEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/ManualCorrectionResult'
+    AuditLogFilterView:
+      type: object
+      properties:
+        employee_id:
+          type: string
+          nullable: true
+        attendance_id:
+          type: string
+          nullable: true
+        action:
+          type: string
+          nullable: true
+        from:
+          type: string
+          nullable: true
+        to:
+          type: string
+          nullable: true
+        timezone:
+          type: string
+    AuditLogList:
+      type: object
+      required: [items, pagination, filter]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditLogView'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+        filter:
+          $ref: '#/components/schemas/AuditLogFilterView'
+    AuditLogListEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/AuditLogList'
+    CorrectionEmployeeSummary:
+      type: object
+      required: [id, name, email, role, team_id]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum: [karyawan, manajer, admin_hr]
+        team_id:
+          type: string
+          format: uuid
+          nullable: true
+    CorrectionCreateInput:
+      type: object
+      required: [work_date, problem_type, reason]
+      properties:
+        employee_id:
+          type: string
+          format: uuid
+          description: 'Opsional. Kosong/ID sendiri berarti pengajuan pribadi; ID lain hanya untuk Manajer dengan target dalam scope.'
+        work_date:
+          type: string
+          format: date
+        problem_type:
+          type: string
+          enum: [lupa_check_in, lupa_check_out, waktu_tercatat_keliru, lainnya]
+        proposed_check_in_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 'RFC3339 dengan offset; wajib untuk ''lupa_check_in'', opsional untuk ''waktu_tercatat_keliru'', dilarang untuk jenis lain.'
+        proposed_check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 'RFC3339 dengan offset; wajib untuk ''lupa_check_out'', opsional untuk ''lupa_check_in''/''waktu_tercatat_keliru'', dilarang untuk ''lainnya''.'
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1000
+    CorrectionUpdateInput:
+      type: object
+      required: [work_date, problem_type, reason]
+      properties:
+        work_date:
+          type: string
+          format: date
+        problem_type:
+          type: string
+          enum: [lupa_check_in, lupa_check_out, waktu_tercatat_keliru, lainnya]
+        proposed_check_in_at:
+          type: string
+          format: date-time
+          nullable: true
+        proposed_check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1000
+    CorrectionDecisionInput:
+      type: object
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [approve, reject]
+        decision_note:
+          type: string
+          nullable: true
+          maxLength: 1000
+          description: 'Wajib 1–1000 karakter saat ''reject''; opsional saat ''approve''.'
+    CurrentAttendanceView:
+      type: object
+      required: [id, check_in_at, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        check_in_at:
+          type: string
+          format: date-time
+        check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+        status:
+          type: string
+          enum: [sudah_check_in, terlambat]
+    CorrectionView:
+      type: object
+      required: [id, employee, work_date, problem_type, reason, status, created_by, created_at, updated_at, current_attendance]
+      properties:
+        id:
+          type: string
+          format: uuid
+        employee:
+          $ref: '#/components/schemas/CorrectionEmployeeSummary'
+        work_date:
+          type: string
+          format: date
+        problem_type:
+          type: string
+          enum: [lupa_check_in, lupa_check_out, waktu_tercatat_keliru, lainnya]
+        proposed_check_in_at:
+          type: string
+          format: date-time
+          nullable: true
+        proposed_check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+        reason:
+          type: string
+        status:
+          type: string
+          enum: [menunggu, disetujui, ditolak]
+        created_by:
+          $ref: '#/components/schemas/RoleUserSummary'
+        reviewed_by:
+          allOf:
+            - $ref: '#/components/schemas/RoleUserSummary'
+          nullable: true
+        decision_note:
+          type: string
+          nullable: true
+        decided_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        current_attendance:
+          allOf:
+            - $ref: '#/components/schemas/CurrentAttendanceView'
+          nullable: true
+    CorrectionEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/CorrectionView'
+    CorrectionListFilterView:
+      type: object
+      properties:
+        status:
+          type: string
+          nullable: true
+        employee_id:
+          type: string
+          nullable: true
+        team_id:
+          type: string
+          nullable: true
+        search:
+          type: string
+          nullable: true
+        from:
+          type: string
+          format: date
+          nullable: true
+        to:
+          type: string
+          format: date
+          nullable: true
+    CorrectionList:
+      type: object
+      required: [items, pagination, filter]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CorrectionView'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+        filter:
+          $ref: '#/components/schemas/CorrectionListFilterView'
+    CorrectionListEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/CorrectionList'
+    HistoryEntry:
+      type: object
+      required: [id, action, actor, changes, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        action:
+          type: string
+          enum: [created, updated, approved, rejected]
+        actor:
+          $ref: '#/components/schemas/RoleUserSummary'
+        changes:
+          type: object
+          nullable: true
+          description: 'JSON before/after sesuai aksi, dikembalikan apa adanya.'
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+    HistoriesView:
+      type: object
+      required: [correction_id, items]
+      properties:
+        correction_id:
+          type: string
+          format: uuid
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/HistoryEntry'
+    HistoriesEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/HistoriesView'
+    EmployeeInput:
+      type: object
+      required: [name, email, role]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 150
+          example: Karyawan Baru
+        email:
+          type: string
+          format: email
+          maxLength: 255
+          example: karyawan.baru@example.com
+        role:
+          type: string
+          enum: [karyawan, manajer, admin_hr]
+        status:
+          type: string
+          enum: [active, inactive]
+          description: 'Opsional saat create (default ''active''); wajib saat update.'
+        team_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: 'Wajib untuk role ''manajer''.'
+        manager_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: 'Harus Manajer aktif pada tim yang sama; tidak boleh diri sendiri/siklus.'
+        employee_code:
+          type: string
+          nullable: true
+          maxLength: 50
+          description: 'Unik case-insensitive bila diisi.'
+        position:
+          type: string
+          nullable: true
+          maxLength: 150
+    EmployeeView:
+      type: object
+      required: [id, name, email, role, status, must_change_password, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum: [karyawan, manajer, admin_hr]
+        status:
+          type: string
+          enum: [active, inactive]
+        employee_code:
+          type: string
+          nullable: true
+        position:
+          type: string
+          nullable: true
+        team:
+          allOf:
+            - $ref: '#/components/schemas/TeamSummary'
+          nullable: true
+        manager:
+          allOf:
+            - $ref: '#/components/schemas/UserSummary'
+          nullable: true
+        must_change_password:
+          type: boolean
+        created_by:
+          allOf:
+            - $ref: '#/components/schemas/UserSummary'
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    EmployeeEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/EmployeeView'
+    CreateEmployeeResult:
+      type: object
+      required: [employee, temporary_password]
+      properties:
+        employee:
+          $ref: '#/components/schemas/EmployeeView'
+        temporary_password:
+          type: string
+          description: 'Kata sandi sementara 16 karakter; hanya muncul sekali pada respons create dan tidak pernah di log/list/detail.'
+          example: Ab3dEf7hJk9mNp2q
+    CreateEmployeeEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/CreateEmployeeResult'
+    EmployeeListFilterView:
+      type: object
+      properties:
+        search:
+          type: string
+          nullable: true
+        role:
+          type: string
+          nullable: true
+        status:
+          type: string
+          nullable: true
+        team_id:
+          type: string
+          nullable: true
+        manager_id:
+          type: string
+          nullable: true
+    EmployeeList:
+      type: object
+      required: [items, pagination, filter]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EmployeeView'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+        filter:
+          $ref: '#/components/schemas/EmployeeListFilterView'
+    EmployeeListEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/EmployeeList'
+    TeamInput:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: Tim Baru
+        description:
+          type: string
+          nullable: true
+          maxLength: 1000
+          example: Tim operasional lapangan
+    TeamView:
+      type: object
+      required: [id, name, member_count, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        description:
+          type: string
+          nullable: true
+        member_count:
+          type: integer
+          format: int64
+          example: 0
+        created_by:
+          allOf:
+            - $ref: '#/components/schemas/UserSummary'
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    TeamEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/TeamView'
+    TeamListFilterView:
+      type: object
+      properties:
+        search:
+          type: string
+          nullable: true
+    TeamList:
+      type: object
+      required: [items, pagination, filter]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TeamView'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+        filter:
+          $ref: '#/components/schemas/TeamListFilterView'
+    TeamListEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/TeamList'
+    TeamDeleteResult:
+      type: object
+      required: [id, deleted]
+      properties:
+        id:
+          type: string
+          format: uuid
+        deleted:
+          type: boolean
+          example: true
+    TeamDeleteEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/TeamDeleteResult'
+    MemberView:
+      type: object
+      required: [id, name, email, role, status, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum: [karyawan, manajer, admin_hr]
+        status:
+          type: string
+          enum: [active, inactive, pending_activation]
+        employee_code:
+          type: string
+          nullable: true
+        position:
+          type: string
+          nullable: true
+        team:
+          allOf:
+            - $ref: '#/components/schemas/TeamSummary'
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    MemberList:
+      type: object
+      required: [items, pagination, filter]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberView'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+        filter:
+          $ref: '#/components/schemas/TeamListFilterView'
+    MemberListEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/MemberList'
+    OrganizationScheduleInput:
+      type: object
+      required: [work_start, work_end, work_days, timezone]
+      properties:
+        work_start:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          example: '08:30'
+        work_end:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          example: '17:30'
+        late_tolerance_minutes:
+          type: integer
+          minimum: 0
+          maximum: 240
+          default: 0
+          example: 20
+        work_days:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: integer
+            minimum: 1
+            maximum: 7
+          example: [1, 2, 3, 4, 5]
+        timezone:
+          type: string
+          maxLength: 64
+          description: 'Zona waktu IANA valid.'
+          example: Asia/Jakarta
+    IndividualScheduleInput:
+      type: object
+      required: [work_start, work_end, work_days]
+      properties:
+        work_start:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          example: '07:00'
+        work_end:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          example: '15:00'
+        late_tolerance_minutes:
+          type: integer
+          minimum: 0
+          maximum: 240
+          default: 0
+          example: 10
+        work_days:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: integer
+            minimum: 1
+            maximum: 7
+          example: [1, 2, 3, 4, 5]
+    OrganizationScheduleView:
+      type: object
+      required: [schedule, timezone]
+      properties:
+        schedule:
+          allOf:
+            - $ref: '#/components/schemas/ScheduleView'
+          nullable: true
+        timezone:
+          type: string
+          example: Asia/Jakarta
+    OrganizationScheduleEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/OrganizationScheduleView'
+    IndividualScheduleView:
+      type: object
+      required: [employee, schedule, organization_schedule]
+      properties:
+        employee:
+          $ref: '#/components/schemas/UserSummary'
+        schedule:
+          allOf:
+            - $ref: '#/components/schemas/ScheduleView'
+          nullable: true
+        organization_schedule:
+          allOf:
+            - $ref: '#/components/schemas/ScheduleView'
+          nullable: true
+    IndividualScheduleEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/IndividualScheduleView'
+    DashboardSummary:
+      type: object
+      required: [total, sudah_check_in, terlambat, belum_check_in]
+      properties:
+        total:
+          type: integer
+          format: int64
+          example: 3
+        sudah_check_in:
+          type: integer
+          format: int64
+          description: 'Semua yang memiliki catatan absensi pada tanggal konteks (termasuk terlambat).'
+          example: 1
+        terlambat:
+          type: integer
+          format: int64
+          description: 'Subset dari ''sudah_check_in''.'
+          example: 1
+        belum_check_in:
+          type: integer
+          format: int64
+          example: 2
+    DashboardEmployee:
+      type: object
+      required: [id, name, email, role]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum: [karyawan, manajer, admin_hr]
+        employee_code:
+          type: string
+          nullable: true
+        position:
+          type: string
+          nullable: true
+        team_id:
+          type: string
+          format: uuid
+          nullable: true
+    DashboardItem:
+      type: object
+      required: [employee, work_date, status, has_correction]
+      properties:
+        employee:
+          $ref: '#/components/schemas/DashboardEmployee'
+        work_date:
+          type: string
+          format: date
+        status:
+          type: string
+          enum: [belum_check_in, sudah_check_in, terlambat]
+        check_in_at:
+          type: string
+          format: date-time
+          nullable: true
+        check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+        has_correction:
+          type: boolean
+        attendance_id:
+          type: string
+          format: uuid
+          nullable: true
+        source:
+          type: string
+          nullable: true
+          enum: [web, koreksi_manual, koreksi_pengajuan]
+    DashboardFilterView:
+      type: object
+      properties:
+        date:
+          type: string
+          format: date
+        status:
+          type: string
+          nullable: true
+        search:
+          type: string
+          nullable: true
+    DashboardView:
+      type: object
+      required: [date, timezone, scope, team, summary, items, pagination, filter]
+      properties:
+        date:
+          type: string
+          format: date
+        timezone:
+          type: string
+        scope:
+          type: string
+          enum: [organization, team]
+        team:
+          allOf:
+            - $ref: '#/components/schemas/TeamSummary'
+          nullable: true
+        summary:
+          $ref: '#/components/schemas/DashboardSummary'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardItem'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+        filter:
+          $ref: '#/components/schemas/DashboardFilterView'
+    DashboardEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/DashboardView'
+
+    RecordsEmployeeView:
+      type: object
+      required: [id, name, email, role]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum: [karyawan, manajer, admin_hr]
+        position:
+          type: string
+          nullable: true
+        employee_code:
+          type: string
+          nullable: true
+        team_id:
+          type: string
+          format: uuid
+          nullable: true
+        team_name:
+          type: string
+          nullable: true
+    AttendanceRecordItem:
+      type: object
+      required: [id, employee, work_date, check_in_at, check_out_at, status, source, has_correction, pending_correction]
+      properties:
+        id:
+          type: string
+          format: uuid
+        employee:
+          $ref: '#/components/schemas/RecordsEmployeeView'
+        work_date:
+          type: string
+          format: date
+        check_in_at:
+          type: string
+          format: date-time
+        check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+        status:
+          type: string
+          enum: [sudah_check_in, terlambat]
+        source:
+          type: string
+          enum: [web, koreksi_manual, koreksi_pengajuan]
+        has_correction:
+          type: boolean
+        pending_correction:
+          type: boolean
+          description: 'true bila ada pengajuan koreksi berstatus menunggu untuk karyawan dan tanggal kerja yang sama.'
+    AttendanceRecordsFilterView:
+      type: object
+      properties:
+        search:
+          type: string
+          nullable: true
+        employee_id:
+          type: string
+          nullable: true
+        from:
+          type: string
+          format: date
+          nullable: true
+        to:
+          type: string
+          format: date
+          nullable: true
+        status:
+          type: string
+          nullable: true
+        team_id:
+          type: string
+          nullable: true
+        corrected:
+          type: boolean
+          nullable: true
+        timezone:
+          type: string
+    AttendanceRecordsList:
+      type: object
+      required: [items, pagination, filter]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AttendanceRecordItem'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+        filter:
+          $ref: '#/components/schemas/AttendanceRecordsFilterView'
+    AttendanceRecordsEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/AttendanceRecordsList'
+    RecordTeamView:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+    RecordManagerView:
+      type: object
+      required: [id, name, email]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+    RecordDetailAttendance:
+      type: object
+      required: [id, work_date, check_in_at, check_out_at, status, source, has_correction, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        work_date:
+          type: string
+          format: date
+        check_in_at:
+          type: string
+          format: date-time
+        check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+        status:
+          type: string
+          enum: [sudah_check_in, terlambat]
+        source:
+          type: string
+          enum: [web, koreksi_manual, koreksi_pengajuan]
+        has_correction:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    RecordDetailEmployee:
+      type: object
+      required: [id, name, email, role]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum: [karyawan, manajer, admin_hr]
+        position:
+          type: string
+          nullable: true
+        employee_code:
+          type: string
+          nullable: true
+        team_id:
+          type: string
+          nullable: true
+        team:
+          allOf:
+            - $ref: '#/components/schemas/RecordTeamView'
+          nullable: true
+        manager_id:
+          type: string
+          nullable: true
+        manager:
+          allOf:
+            - $ref: '#/components/schemas/RecordManagerView'
+          nullable: true
+    RecordScheduleSnapshot:
+      type: object
+      required: [work_schedule_id, schedule_scope, scheduled_start, scheduled_end, late_tolerance_minutes, late_after, timezone]
+      properties:
+        work_schedule_id:
+          type: string
+          format: uuid
+        schedule_scope:
+          type: string
+          enum: [organization, individual]
+        scheduled_start:
+          type: string
+          example: '08:00'
+        scheduled_end:
+          type: string
+          example: '17:00'
+        late_tolerance_minutes:
+          type: integer
+        late_after:
+          type: string
+          example: '08:15'
+        timezone:
+          type: string
+    RecordCorrectionSummary:
+      type: object
+      required: [id, problem_type, status, reason, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        problem_type:
+          type: string
+          enum: [lupa_check_in, lupa_check_out, waktu_tercatat_keliru, lainnya]
+        status:
+          type: string
+          enum: [menunggu, disetujui, ditolak]
+        proposed_check_in_at:
+          type: string
+          format: date-time
+          nullable: true
+        proposed_check_out_at:
+          type: string
+          format: date-time
+          nullable: true
+        reason:
+          type: string
+        decision_note:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        decided_at:
+          type: string
+          format: date-time
+          nullable: true
+    AttendanceRecordDetail:
+      type: object
+      required: [attendance, employee, schedule, audit_logs, corrections]
+      properties:
+        attendance:
+          $ref: '#/components/schemas/RecordDetailAttendance'
+        employee:
+          $ref: '#/components/schemas/RecordDetailEmployee'
+        schedule:
+          $ref: '#/components/schemas/RecordScheduleSnapshot'
+        audit_logs:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditLogView'
+        corrections:
+          type: array
+          items:
+            $ref: '#/components/schemas/RecordCorrectionSummary'
+    AttendanceRecordDetailEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/AttendanceRecordDetail'
+    ScheduleMember:
+      type: object
+      required: [id, name, email, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        position:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [active, inactive, pending_activation]
+        team_id:
+          type: string
+          nullable: true
+        team_name:
+          type: string
+          nullable: true
+    IndividualScheduleListItem:
+      type: object
+      required: [employee, schedule]
+      properties:
+        employee:
+          $ref: '#/components/schemas/ScheduleMember'
+        schedule:
+          allOf:
+            - $ref: '#/components/schemas/ScheduleView'
+          nullable: true
+    IndividualScheduleList:
+      type: object
+      required: [items, organization_schedule, timezone]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndividualScheduleListItem'
+        organization_schedule:
+          allOf:
+            - $ref: '#/components/schemas/ScheduleView'
+          nullable: true
+        timezone:
+          type: string
+    IndividualScheduleListEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/IndividualScheduleList'
+    ScheduleAuditLog:
+      type: object
+      required: [id, work_schedule_id, scope, employee, actor, before_values, after_values, effective_from, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+        work_schedule_id:
+          type: string
+          format: uuid
+        scope:
+          type: string
+          enum: [organization, individual]
+        employee:
+          allOf:
+            - $ref: '#/components/schemas/UserSummary'
+          nullable: true
+        actor:
+          $ref: '#/components/schemas/UserSummary'
+        before_values:
+          type: object
+          nullable: true
+        after_values:
+          type: object
+          nullable: true
+        effective_from:
+          type: string
+          format: date
+        created_at:
+          type: string
+          format: date-time
+    ScheduleAuditLogList:
+      type: object
+      required: [items, pagination, scope]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ScheduleAuditLog'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+        scope:
+          type: string
+          description: 'Filter scope efektif (string kosong berarti semua).'
+    ScheduleAuditLogListEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/ScheduleAuditLogList'

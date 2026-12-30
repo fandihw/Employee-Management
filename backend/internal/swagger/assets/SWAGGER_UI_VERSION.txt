@@ -1,0 +1,4 @@
+Swagger UI assets di folder ini berasal dari paket npm swagger-ui-dist versi 5.17.14
+(https://www.npmjs.com/package/swagger-ui-dist) dan dilisensikan di bawah Apache License 2.0.
+File yang di-vendor: swagger-ui.css, swagger-ui-bundle.js, swagger-ui-standalone-preset.js.
+Tujuannya agar Swagger UI tetap dapat dibuka tanpa akses internet pada lingkungan development/demo.
