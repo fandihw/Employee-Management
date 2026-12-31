@@ -40,6 +40,12 @@ func NewService(repo *Repository, hasher PasswordHasher) (*Service, error) {
 	}, nil
 }
 
+// temporaryPasswordMessage menyesuaikan pesan kebijakan kata sandi dari paket
+// auth agar konteksnya kata sandi sementara yang ditetapkan Admin/HR.
+func temporaryPasswordMessage(message string) string {
+	return strings.Replace(message, "Kata sandi baru", "Kata sandi sementara", 1)
+}
+
 func (s *Service) requireAdmin(actor auth.Principal) error {
 	if actor.User.Role != auth.RoleAdminHR {
 		return ErrForbidden
@@ -48,8 +54,10 @@ func (s *Service) requireAdmin(actor auth.Principal) error {
 }
 
 // Create membuat akun baru berstatus active (default) atau inactive dengan
-// kata sandi sementara acak dan must_change_password=true. Kata sandi
-// sementara dikembalikan sekali dalam CreateResult dan tidak disimpan mentah.
+// kata sandi sementara. Bila Admin/HR mengisi temporary_password, kata sandi
+// itu yang dipakai (tetap divalidasi kebijakan password); bila kosong, server
+// membuat kata sandi acak 16 karakter. Kata sandi sementara dikembalikan
+// sekali dalam CreateResult dan tidak disimpan mentah.
 func (s *Service) Create(ctx context.Context, actor auth.Principal, input Input) (CreateResult, error) {
 	if err := s.requireAdmin(actor); err != nil {
 		return CreateResult{}, err
@@ -57,6 +65,12 @@ func (s *Service) Create(ctx context.Context, actor auth.Principal, input Input)
 
 	fields := make(map[string]string)
 	normalized := normalizeInput(input, true, "", fields)
+	providedPassword := input.TemporaryPassword
+	if providedPassword != "" {
+		if message := auth.ValidateNewPassword(providedPassword); message != "" {
+			addField(fields, "temporary_password", temporaryPasswordMessage(message))
+		}
+	}
 	if len(fields) > 0 {
 		return CreateResult{}, &ValidationError{Fields: fields}
 	}
@@ -78,9 +92,13 @@ func (s *Service) Create(ctx context.Context, actor auth.Principal, input Input)
 			return &ValidationError{Fields: fields}
 		}
 
-		password, err := s.generatePassword()
-		if err != nil {
-			return err
+		password := providedPassword
+		if password == "" {
+			generated, err := s.generatePassword()
+			if err != nil {
+				return err
+			}
+			password = generated
 		}
 		passwordHash, err := s.hasher.Hash(password)
 		if err != nil {

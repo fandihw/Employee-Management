@@ -50,7 +50,7 @@ export function ProfilePage() {
             <InfoItem label="Role">{roleLabel(profile.role)}</InfoItem>
             <InfoItem label="Jabatan">{profile.position || '—'}</InfoItem>
             {profile.role !== 'admin_hr' && <InfoItem label="Tim">{profile.team?.name ?? '—'}</InfoItem>}
-            {profile.role !== 'admin_hr' && <InfoItem label="Manajer">{profile.manager?.name ?? '—'}</InfoItem>}
+            {profile.role === 'karyawan' && <InfoItem label="Manajer">{profile.manager?.name ?? '—'}</InfoItem>}
             <InfoItem label="Kode karyawan">{profile.employee_code || '—'}</InfoItem>
             <InfoItem label="Status akun">{accountStatusLabel(profile.status)}</InfoItem>
             <InfoItem label="Terdaftar sejak">

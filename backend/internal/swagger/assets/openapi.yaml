@@ -796,8 +796,9 @@ paths:
       operationId: createEmployee
       summary: 'Buat akun karyawan (Admin/HR)'
       description: |
-        Hanya Admin/HR. Membuat akun dengan kata sandi sementara acak 16 karakter (hanya dikembalikan **sekali** di
-        'data.temporary_password'), 'must_change_password=true', dan 'created_by' = Admin/HR pembuat. Validasi relasi:
+        Hanya Admin/HR. Membuat akun dengan kata sandi sementara (ditetapkan Admin/HR lewat 'temporary_password' 8–128 karakter
+        berisi huruf dan angka; bila kosong/dihilangkan server membuat acak 16 karakter) yang hanya dikembalikan **sekali** di
+        'data.temporary_password', 'must_change_password=true', dan 'created_by' = Admin/HR pembuat. Validasi relasi:
         'role=manajer' wajib 'team_id'; 'manager_id' harus Manajer aktif satu tim; tanpa self-manager/siklus; email dan
         'employee_code' unik case-insensitive.
       security:
@@ -817,9 +818,10 @@ paths:
               manager_id: 34673d2a-2598-4b85-b4c6-fba1b965ff38
               employee_code: EMP-002
               position: Staf Operasional
+              temporary_password: RahasiaHR2026
       responses:
         '201':
-          description: 'Akun dibuat; kata sandi sementara hanya dikembalikan di respons ini.'
+          description: 'Akun dibuat; kata sandi sementara (yang ditetapkan Admin/HR atau dibuat server) hanya dikembalikan di respons ini.'
           headers:
             Location:
               schema:
@@ -2509,6 +2511,12 @@ components:
           type: string
           nullable: true
           maxLength: 150
+        temporary_password:
+          type: string
+          nullable: true
+          minLength: 8
+          maxLength: 128
+          description: 'Khusus create (ditolak pada PUT). Opsional; bila diisi 8–128 karakter dengan minimal satu huruf dan satu angka. Bila kosong/dihilangkan server membuat kata sandi acak 16 karakter.'
     EmployeeView:
       type: object
       required: [id, name, email, role, status, must_change_password, created_at, updated_at]
@@ -2567,7 +2575,7 @@ components:
           $ref: '#/components/schemas/EmployeeView'
         temporary_password:
           type: string
-          description: 'Kata sandi sementara 16 karakter; hanya muncul sekali pada respons create dan tidak pernah di log/list/detail.'
+          description: 'Kata sandi sementara yang ditetapkan Admin/HR atau dibuat server (16 karakter); hanya muncul sekali pada respons create dan tidak pernah di log/list/detail.'
           example: Ab3dEf7hJk9mNp2q
     CreateEmployeeEnvelope:
       type: object

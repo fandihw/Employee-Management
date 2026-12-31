@@ -27,14 +27,15 @@ const (
 // Input adalah data akun yang dikirim handler. Field opsional berupa pointer
 // agar null/kosong dapat diperlakukan sebagai "tidak diisi".
 type Input struct {
-	Name         string
-	Email        string
-	Role         string
-	Status       string
-	TeamID       *string
-	ManagerID    *string
-	EmployeeCode *string
-	Position     *string
+	Name              string
+	Email             string
+	Role              string
+	Status            string
+	TeamID            *string
+	ManagerID         *string
+	EmployeeCode      *string
+	Position          *string
+	TemporaryPassword string
 }
 
 // ListFilter adalah filter daftar karyawan yang sudah divalidasi handler.

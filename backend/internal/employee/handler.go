@@ -48,6 +48,11 @@ type employeePayload struct {
 	Position     *string `json:"position"`
 }
 
+type createEmployeePayload struct {
+	employeePayload
+	TemporaryPassword string `json:"temporary_password"`
+}
+
 type createResponse struct {
 	Employee          EmployeeView `json:"employee"`
 	TemporaryPassword string       `json:"temporary_password"`
@@ -78,7 +83,7 @@ func (h *Handler) Create(c *gin.Context) {
 		return
 	}
 
-	var payload employeePayload
+	var payload createEmployeePayload
 	if err := request.DecodeJSON(c, &payload); err != nil {
 		response.Error(c, http.StatusBadRequest, response.CodeBadRequest, "Format JSON tidak valid.", nil)
 		return
@@ -192,6 +197,12 @@ func (p employeePayload) toInput() Input {
 		EmployeeCode: p.EmployeeCode,
 		Position:     p.Position,
 	}
+}
+
+func (p createEmployeePayload) toInput() Input {
+	input := p.employeePayload.toInput()
+	input.TemporaryPassword = p.TemporaryPassword
+	return input
 }
 
 func (h *Handler) handleError(c *gin.Context, err error) {

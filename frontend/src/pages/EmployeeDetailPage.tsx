@@ -304,7 +304,7 @@ function EditEmployeeModal({
   open: boolean
   employee: EmployeeView
   teams: Array<{ id: string; name: string }>
-  managers: Array<{ id: string; name: string }>
+  managers: Array<Pick<EmployeeView, 'id' | 'name' | 'team'>>
   onClose: () => void
   onSaved: (updated: EmployeeView) => void
 }) {
@@ -353,7 +353,7 @@ function EditEmployeeModal({
         role,
         status: employee.status,
         team_id: teamId || null,
-        manager_id: managerId || null,
+        manager_id: role === 'manajer' ? null : managerId || null,
         employee_code: employeeCode.trim() || null,
         position: position.trim() || null,
       })
@@ -396,7 +396,15 @@ function EditEmployeeModal({
             <Input value={employeeCode} onChange={(event) => setEmployeeCode(event.target.value)} />
           </Field>
           <Field label="Role" error={fields.role} required>
-            <Select value={role} onChange={(event) => setRole(event.target.value)} invalid={Boolean(fields.role)}>
+            <Select
+              value={role}
+              onChange={(event) => {
+                const nextRole = event.target.value
+                setRole(nextRole)
+                if (nextRole === 'manajer') setManagerId('')
+              }}
+              invalid={Boolean(fields.role)}
+            >
               <option value="karyawan">Karyawan</option>
               <option value="manajer">Manajer</option>
               <option value="admin_hr">Admin / HR</option>
@@ -412,16 +420,19 @@ function EditEmployeeModal({
               ))}
             </Select>
           </Field>
-          <Field label="Manajer (opsional)" error={fields.manager_id} className="sm:col-span-2">
-            <Select value={managerId} onChange={(event) => setManagerId(event.target.value)} invalid={Boolean(fields.manager_id)}>
-              <option value="">Tanpa manajer</option>
-              {managers.map((manager) => (
-                <option key={manager.id} value={manager.id}>
-                  {manager.name}
-                </option>
-              ))}
-            </Select>
-          </Field>
+          {role !== 'manajer' && (
+            <Field label="Manajer (opsional)" error={fields.manager_id} className="sm:col-span-2">
+              <Select value={managerId} onChange={(event) => setManagerId(event.target.value)} invalid={Boolean(fields.manager_id)}>
+                <option value="">Tanpa manajer</option>
+                {managers.map((manager) => (
+                  <option key={manager.id} value={manager.id}>
+                    {manager.name}
+                    {manager.team?.name ? ` - Manajer ${manager.team.name}` : ''}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          )}
         </div>
         <p className="text-xs text-ink-3">
           Status akun saat ini: {accountStatusLabel(employee.status)}. Gunakan tombol Nonaktifkan pada halaman detail

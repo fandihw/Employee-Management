@@ -112,11 +112,33 @@ func TestServiceIntegrationCreateEmployee(t *testing.T) {
 		t.Errorf("EmployeeView membocorkan kredensial: %s", encoded)
 	}
 
-	// Akun dapat login dengan kata sandi sementara dan wajib mengganti kata sandi.
 	authService, err := auth.NewService(auth.NewRepository(f.schema.Pool), f.hasher, time.Hour)
 	if err != nil {
 		t.Fatalf("auth.NewService() error = %v", err)
 	}
+
+	// Admin/HR dapat menetapkan kata sandi sementara sendiri; hash tersimpan
+	// cocok dan kata sandi itu dapat dipakai login.
+	chosenPassword := "RahasiaHR2026"
+	chosenResult := f.create(t, Input{
+		Name: "Karyawan Sandi Pilihan", Email: "sandi.pilihan@example.com", Role: "karyawan",
+		TeamID: &teamA, ManagerID: &managerAID, TemporaryPassword: chosenPassword,
+	})
+	if chosenResult.TemporaryPassword != chosenPassword {
+		t.Errorf("temporary_password = %q, want %q", chosenResult.TemporaryPassword, chosenPassword)
+	}
+	var chosenHash string
+	if err := f.schema.Pool.QueryRow(ctx, `SELECT password_hash FROM users WHERE id = $1::uuid`, chosenResult.Employee.ID).Scan(&chosenHash); err != nil {
+		t.Fatalf("query hash karyawan sandi pilihan: %v", err)
+	}
+	if matches, err := f.hasher.Verify(chosenPassword, chosenHash); err != nil || !matches {
+		t.Errorf("hash kata sandi pilihan tidak cocok: matches=%v err=%v", matches, err)
+	}
+	if _, err := authService.Login(ctx, "sandi.pilihan@example.com", chosenPassword); err != nil {
+		t.Errorf("login dengan kata sandi pilihan error = %v", err)
+	}
+
+	// Akun dapat login dengan kata sandi sementara dan wajib mengganti kata sandi.
 	login, err := authService.Login(ctx, "budi.santoso@example.com", result.TemporaryPassword)
 	if err != nil {
 		t.Fatalf("login dengan kata sandi sementara error = %v", err)
@@ -298,6 +320,26 @@ func TestServiceIntegrationCreateValidationRules(t *testing.T) {
 			input: func() Input { in := valid(); in.TeamID = nil; return in }(),
 			want:  map[string]string{"manager_id": "Atasan harus berada pada tim yang sama"},
 		},
+		{
+			name:  "kata sandi sementara terlalu pendek",
+			input: func() Input { in := valid(); in.TemporaryPassword = "Ab1"; return in }(),
+			want:  map[string]string{"temporary_password": "Kata sandi sementara minimal 8 karakter"},
+		},
+		{
+			name:  "kata sandi sementara tanpa angka",
+			input: func() Input { in := valid(); in.TemporaryPassword = "hanyahuruf"; return in }(),
+			want:  map[string]string{"temporary_password": "harus mengandung minimal satu huruf dan satu angka"},
+		},
+		{
+			name:  "kata sandi sementara tanpa huruf",
+			input: func() Input { in := valid(); in.TemporaryPassword = "12345678"; return in }(),
+			want:  map[string]string{"temporary_password": "harus mengandung minimal satu huruf dan satu angka"},
+		},
+		{
+			name:  "kata sandi sementara terlalu panjang",
+			input: func() Input { in := valid(); in.TemporaryPassword = strings.Repeat("a1", 65); return in }(),
+			want:  map[string]string{"temporary_password": "maksimal 128 karakter"},
+		},
 	}
 
 	before := countUsers(t, f, "")
@@ -315,13 +357,15 @@ func TestServiceIntegrationCreateValidationRules(t *testing.T) {
 	_, err := f.service.Create(ctx, f.admin, Input{
 		Name: "", Email: "bukan-email", Role: "owner", Status: "hapus",
 		TeamID: strPtr("x"), ManagerID: strPtr("y"),
-		EmployeeCode: strPtr(strings.Repeat("k", 51)),
-		Position:     strPtr(strings.Repeat("p", 151)),
+		EmployeeCode:      strPtr(strings.Repeat("k", 51)),
+		Position:          strPtr(strings.Repeat("p", 151)),
+		TemporaryPassword: "pendek",
 	})
 	assertValidationFields(t, err, map[string]string{
 		"name": "wajib diisi", "email": "Format email", "role": "Role harus", "status": "Status harus",
 		"team_id": "Format team_id", "manager_id": "Format manager_id",
 		"employee_code": "maksimal 50", "position": "maksimal 150",
+		"temporary_password": "Kata sandi sementara minimal 8 karakter",
 	})
 
 	// Tim yang sama, atasan valid, dan kode kosong untuk beberapa akun.

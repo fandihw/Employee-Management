@@ -1,6 +1,6 @@
 import { useMemo, useState, type FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { ArrowLeft, Building2, Check, Copy, Plus, ShieldCheck, UserPlus } from 'lucide-react'
+import { ArrowLeft, Building2, Check, Copy, Eye, EyeOff, Plus, ShieldCheck, UserPlus } from 'lucide-react'
 import { api, ApiError, errorMessage } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { useAsync } from '../lib/hooks'
@@ -33,6 +33,8 @@ export function EmployeeNewPage() {
   const [teamId, setTeamId] = useState('')
   const [managerId, setManagerId] = useState('')
   const [status, setStatus] = useState('active')
+  const [temporaryPassword, setTemporaryPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [fields, setFields] = useState<Record<string, string>>({})
@@ -86,6 +88,11 @@ export function EmployeeNewPage() {
     if (!email.trim()) next.email = 'Email wajib diisi.'
     else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) next.email = 'Format email tidak valid.'
     if (!role) next.role = 'Role wajib dipilih.'
+    if (!temporaryPassword) next.temporary_password = 'Kata sandi sementara wajib diisi.'
+    else if (temporaryPassword.length < 8) next.temporary_password = 'Kata sandi sementara minimal 8 karakter.'
+    else if (temporaryPassword.length > 128) next.temporary_password = 'Kata sandi sementara maksimal 128 karakter.'
+    else if (!/[A-Za-z]/.test(temporaryPassword) || !/\d/.test(temporaryPassword))
+      next.temporary_password = 'Kata sandi sementara harus mengandung minimal satu huruf dan satu angka.'
     if (role === 'manajer' && !teamId) next.team_id = 'Role Manajer wajib memiliki tim.'
     setFields(next)
     if (Object.keys(next).length > 0) return
@@ -99,9 +106,10 @@ export function EmployeeNewPage() {
         role,
         status,
         team_id: teamId || null,
-        manager_id: managerId || null,
+        manager_id: role === 'manajer' ? null : managerId || null,
         employee_code: employeeCode.trim() || null,
         position: position.trim() || null,
+        temporary_password: temporaryPassword,
       })
       setCreated(result)
     } catch (err) {
@@ -128,7 +136,7 @@ export function EmployeeNewPage() {
       <Breadcrumb items={[{ label: 'Karyawan', to: '/app/people' }, { label: 'Tambah akun' }]} />
       <PageHeading
         title="Tambah akun"
-        subtitle="Buat akun untuk karyawan, manajer, atau Admin/HR. Pengguna menetapkan kata sandi sebelum login pertama."
+        subtitle="Buat akun untuk karyawan, manajer, atau Admin/HR. Anda menetapkan kata sandi sementara yang wajib diganti pengguna saat login pertama."
         actions={
           <Link to="/app/people">
             <Button variant="secondary" icon={<ArrowLeft size={15} />}>
@@ -188,7 +196,15 @@ export function EmployeeNewPage() {
                 />
               </Field>
               <Field label="Role" error={fields.role} required>
-                <Select value={role} onChange={(event) => setRole(event.target.value)} invalid={Boolean(fields.role)}>
+                <Select
+                  value={role}
+                  onChange={(event) => {
+                    const nextRole = event.target.value
+                    setRole(nextRole)
+                    if (nextRole === 'manajer') setManagerId('')
+                  }}
+                  invalid={Boolean(fields.role)}
+                >
                   <option value="" disabled>
                     Pilih satu role
                   </option>
@@ -203,13 +219,40 @@ export function EmployeeNewPage() {
                   <option value="inactive">Nonaktif</option>
                 </Select>
               </Field>
+              <Field
+                label="Kata sandi sementara"
+                error={fields.temporary_password}
+                hint="Minimal 8 karakter, mengandung huruf dan angka. Pengguna wajib menggantinya saat login pertama."
+                required
+                className="sm:col-span-2"
+              >
+                <div className="relative">
+                  <Input
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={temporaryPassword}
+                    onChange={(event) => setTemporaryPassword(event.target.value)}
+                    placeholder="Contoh: Kite2026Aman"
+                    invalid={Boolean(fields.temporary_password)}
+                    className="pr-11"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((value) => !value)}
+                    className="focus-ring absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-ink-3 transition-colors hover:text-ink"
+                    aria-label={showPassword ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
+                  >
+                    {showPassword ? <Eye size={16} /> : <EyeOff size={16} />}
+                  </button>
+                </div>
+              </Field>
             </div>
           </Card>
 
           <Card className="p-6">
             <h2 className="text-lg font-semibold text-ink">Relasi organisasi</h2>
             <p className="mt-0.5 text-xs text-ink-2">
-              Role terpilih: {roleLabel(role)} — {role === 'manajer' ? 'tim wajib diisi; manajer opsional.' : 'tim dan manajer opsional.'}
+              Role terpilih: {roleLabel(role)} — {role === 'manajer' ? 'tim wajib diisi.' : 'tim dan manajer opsional.'}
             </p>
             <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
               <Field label="Tim" error={fields.team_id} required={role === 'manajer'}>
@@ -222,24 +265,27 @@ export function EmployeeNewPage() {
                   ))}
                 </Select>
               </Field>
-              <Field
-                label="Manajer (opsional)"
-                error={fields.manager_id}
-                hint="Kosongkan jika melapor langsung ke Admin/HR"
-              >
-                <Select
-                  value={managerId}
-                  onChange={(event) => setManagerId(event.target.value)}
-                  invalid={Boolean(fields.manager_id)}
+              {role !== 'manajer' && (
+                <Field
+                  label="Manajer (opsional)"
+                  error={fields.manager_id}
+                  hint="Kosongkan jika melapor langsung ke Admin/HR"
                 >
-                  <option value="">Tanpa manajer</option>
-                  {managerList.map((manager) => (
-                    <option key={manager.id} value={manager.id}>
-                      {manager.name}
-                    </option>
-                  ))}
-                </Select>
-              </Field>
+                  <Select
+                    value={managerId}
+                    onChange={(event) => setManagerId(event.target.value)}
+                    invalid={Boolean(fields.manager_id)}
+                  >
+                    <option value="">Tanpa manajer</option>
+                    {managerList.map((manager) => (
+                      <option key={manager.id} value={manager.id}>
+                        {manager.name}
+                        {manager.team?.name ? ` - Manajer ${manager.team.name}` : ''}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+              )}
             </div>
             <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
               <p className="text-xs text-ink-3">
@@ -306,7 +352,7 @@ export function EmployeeNewPage() {
           </div>
           <div className="mt-5 flex items-start gap-2 rounded-xl bg-card-alt px-3.5 py-3 text-[11px] leading-relaxed text-ink-3">
             <ShieldCheck size={14} className="mt-0.5 shrink-0 text-ink-3" />
-            Kata sandi sementara dibuat acak dan hanya ditampilkan sekali setelah akun dibuat.
+            Kata sandi sementara ditetapkan oleh Admin/HR dan hanya ditampilkan sekali setelah akun dibuat. Pengguna wajib menggantinya saat login pertama.
           </div>
         </Card>
       </form>
@@ -333,6 +379,8 @@ export function EmployeeNewPage() {
                 setTeamId('')
                 setManagerId('')
                 setStatus('active')
+                setTemporaryPassword('')
+                setShowPassword(false)
                 setFields({})
                 setFormError(null)
               }}
@@ -352,8 +400,8 @@ export function EmployeeNewPage() {
         {created && (
           <div className="flex flex-col gap-4">
             <InfoNote tone="warn">
-              Salin dan serahkan kata sandi sementara ini kepada pengguna. Kata sandi tidak akan ditampilkan lagi
-              setelah jendela ini ditutup.
+              Salin dan serahkan kata sandi sementara yang Anda tetapkan ini kepada pengguna. Kata sandi tidak akan
+              ditampilkan lagi setelah jendela ini ditutup.
             </InfoNote>
             <div className="rounded-xl border border-accent/30 bg-accent/8 p-4">
               <p className="mono-label !text-accent">Kata sandi sementara</p>

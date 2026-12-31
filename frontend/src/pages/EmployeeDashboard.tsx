@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import {
   ArrowRight,
+  CalendarDays,
   CheckCircle2,
   Clock,
   LogIn,
@@ -25,6 +26,8 @@ import {
   problemLabel,
   roleLabel,
   tzLabel,
+  workDaysLabel,
+  workDaysShort,
 } from '../lib/format'
 import type { CorrectionList, HistoryView, TodayView } from '../lib/types'
 import {
@@ -259,6 +262,74 @@ export function EmployeeDashboard({ historyPath = '/app/attendance' }: { history
         </Card>
 
         <div className="flex flex-col gap-5">
+          {view && (
+            <Card className="p-6">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-semibold text-ink">Jadwal kerja</h2>
+                  <p className="mt-0.5 text-xs text-ink-2">Jadwal yang berlaku untuk Anda saat ini</p>
+                </div>
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-accent/12 text-accent">
+                  <CalendarDays size={18} />
+                </span>
+              </div>
+
+              <div className="mt-4 flex flex-wrap gap-1.5">
+                {workDaysShort([1, 2, 3, 4, 5, 6, 7]).map((label, index) => {
+                  const isoDay = index + 1
+                  const active = view.schedule.work_days.includes(isoDay)
+                  return (
+                    <span
+                      key={isoDay}
+                      className={`inline-flex h-8 min-w-[42px] items-center justify-center rounded-lg px-2 text-[11px] font-semibold ${
+                        active ? 'bg-accent/12 text-accent' : 'bg-card-alt text-ink-3'
+                      }`}
+                    >
+                      {label}
+                    </span>
+                  )
+                })}
+              </div>
+              <p className="mt-2 text-xs text-ink-3">Hari kerja: {workDaysLabel(view.schedule.work_days)}</p>
+
+              <div className="mt-4 flex flex-col gap-3 border-t border-line pt-4">
+                <div className="flex items-start justify-between gap-3">
+                  <span className="text-xs text-ink-2">Jam kerja</span>
+                  <span className="text-right text-xs font-semibold text-ink">
+                    {formatShiftRange(view.schedule.work_start, view.schedule.work_end)} {tzLabel(tz)}
+                  </span>
+                </div>
+                <div className="flex items-start justify-between gap-3">
+                  <span className="text-xs text-ink-2">Toleransi keterlambatan</span>
+                  <span className="text-right text-xs font-semibold text-ink">
+                    {view.schedule.late_tolerance_minutes} menit
+                  </span>
+                </div>
+                <div className="flex items-start justify-between gap-3">
+                  <span className="text-xs text-ink-2">Batas check-in tepat waktu</span>
+                  <span className="text-right text-xs font-semibold text-ink">
+                    {view.schedule.late_after} {tzLabel(tz)}
+                  </span>
+                </div>
+                <div className="flex items-start justify-between gap-3">
+                  <span className="text-xs text-ink-2">Jenis jadwal</span>
+                  <Badge tone={view.schedule.scope === 'individual' ? 'accent' : 'muted'}>
+                    {view.schedule.scope === 'individual' ? 'Jadwal individu' : 'Jadwal organisasi'}
+                  </Badge>
+                </div>
+                <div className="flex items-start justify-between gap-3">
+                  <span className="text-xs text-ink-2">Berlaku</span>
+                  <span className="text-right text-xs font-semibold text-ink">
+                    Sejak {formatDateMedium(view.schedule.effective_from)}
+                    {view.schedule.effective_to
+                      ? ` s.d. ${formatDateMedium(view.schedule.effective_to)}`
+                      : ''}
+                  </span>
+                </div>
+              </div>
+            </Card>
+          )}
+
           <Card className="flex flex-col p-6">
             <div className="flex items-start justify-between gap-3">
               <h2 className="text-lg font-semibold text-ink">Pengajuan koreksi</h2>

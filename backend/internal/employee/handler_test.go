@@ -288,7 +288,7 @@ func TestCreateEmployeeHandler(t *testing.T) {
 		}
 		principal := testPrincipal(auth.RoleAdminHR)
 		router := newTestRouter(principal, service)
-		body := `{"name":"Karyawan Baru","email":"baru@example.com","role":"karyawan","team_id":"` + testTeamID + `","manager_id":"` + testManagerID + `","employee_code":"EMP-100","position":"Staf"}`
+		body := `{"name":"Karyawan Baru","email":"baru@example.com","role":"karyawan","team_id":"` + testTeamID + `","manager_id":"` + testManagerID + `","employee_code":"EMP-100","position":"Staf","temporary_password":"Rahasia123"}`
 		recorder := performRequest(router, http.MethodPost, "/api/v1/employees", body, testToken)
 
 		if recorder.Code != http.StatusCreated {
@@ -305,7 +305,8 @@ func TestCreateEmployeeHandler(t *testing.T) {
 			input.Status != "" || input.TeamID == nil || *input.TeamID != testTeamID ||
 			input.ManagerID == nil || *input.ManagerID != testManagerID ||
 			input.EmployeeCode == nil || *input.EmployeeCode != "EMP-100" ||
-			input.Position == nil || *input.Position != "Staf" {
+			input.Position == nil || *input.Position != "Staf" ||
+			input.TemporaryPassword != "Rahasia123" {
 			t.Errorf("input create = %+v", input)
 		}
 
@@ -520,7 +521,7 @@ func TestGetUpdateDeactivateEmployeeHandler(t *testing.T) {
 	t.Run("update decode error", func(t *testing.T) {
 		service := &fakeUseCase{}
 		router := newTestRouter(testPrincipal(auth.RoleAdminHR), service)
-		for _, body := range []string{`{"name":`, `{"name":"A","email":"a@example.com","role":"karyawan","status":"active","extra":1}`} {
+		for _, body := range []string{`{"name":`, `{"name":"A","email":"a@example.com","role":"karyawan","status":"active","extra":1}`, `{"name":"A","email":"a@example.com","role":"karyawan","status":"active","temporary_password":"Rahasia123"}`} {
 			recorder := performRequest(router, http.MethodPut, "/api/v1/employees/"+testEmployeeID, body, testToken)
 			if recorder.Code != http.StatusBadRequest || service.updateCalls != 0 {
 				t.Errorf("status=%d calls=%d, want 400 dan 0", recorder.Code, service.updateCalls)
